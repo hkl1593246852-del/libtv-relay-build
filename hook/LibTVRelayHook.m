@@ -143,6 +143,9 @@ static NSURL *TVRelayRewriteURL(NSURL *url) {
     if (!target) {
         return url;
     }
+    if ([target.lowercaseString containsString:@"relay.example.com"] || [target containsString:@"["]) {
+        return url;
+    }
     NSURLComponents *parts = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     if (!parts) {
         return url;
