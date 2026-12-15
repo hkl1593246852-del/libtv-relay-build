@@ -267,6 +267,7 @@ static id TVRelayRewriteJSONValue(id value, BOOL *changed) {
                     continue;
                 }
                 if (gStripDeviceRisk) {
+                    out[key] = @"";
                     *changed = YES;
                     continue;
                 }
@@ -355,6 +356,29 @@ static NSURLRequest *TVRelayRewriteRequest(NSURLRequest *request) {
                     [copy setValue:gDeviceRiskTokenOverride forHTTPHeaderField:name];
                 } else if (gStripDeviceRisk) {
                     [copy setValue:nil forHTTPHeaderField:name];
+                }
+            }
+        }
+        if (copy.URL.query.length) {
+            NSURLComponents *components = [NSURLComponents componentsWithURL:copy.URL resolvingAgainstBaseURL:NO];
+            if (components) {
+                NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray array];
+                BOOL changed = NO;
+                for (NSURLQueryItem *item in components.queryItems) {
+                    if (item.name.length && TVRelayIsRiskTokenName(item.name)) {
+                        if (gDeviceRiskTokenOverride.length) {
+                            [items addObject:[NSURLQueryItem queryItemWithName:item.name value:gDeviceRiskTokenOverride]];
+                        } else {
+                            [items addObject:[NSURLQueryItem queryItemWithName:item.name value:@""]];
+                        }
+                        changed = YES;
+                    } else {
+                        [items addObject:item];
+                    }
+                }
+                if (changed) {
+                    components.queryItems = items;
+                    copy.URL = components.URL;
                 }
             }
         }
