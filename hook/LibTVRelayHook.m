@@ -60,7 +60,11 @@ static NSInteger gPresentRetries = 0;
 static BOOL gSetupScheduled = NO;
 static CFAbsoluteTime gRelayTouchStart = 0;
 static BOOL gRelayGestureFired = NO;
-static int gHiddenImageIndex = -1;
+#define TVRELAY_MAX_IMAGES 2048
+static BOOL gHiddenImage[TVRELAY_MAX_IMAGES];
+static int gScannedImageCount = -1;
+static int gVisibleImageCount = 0;
+static const char *gSelfImagePath = NULL;
 static intptr_t gMainSlide = 0;
 
 static void TVRelayLog(NSString *fmt, ...) {
@@ -467,6 +471,8 @@ static BOOL TVRelayCStringHidden(const char *path) {
         "jailbreak", "liblibtvrelay", "libtvrelay.json", "libtvrelay",
         "mobileguardiand", "amfid", "jailbreakd", "unc0ver", "checkra1n",
         "palera1n", "dopamine", "trollstore", "trollstorehelper",
+        "preferenceloader", "rocketbootstrap", "appsync", "libprefs", "libmis",
+        "tweakloader", "substitute-inserter", "taurine", "odyssey", "xina",
     };
     char buffer[1024];
     size_t len = strlen(path);
@@ -537,71 +543,124 @@ static void TVRelayPatchSlotArray(const uintptr_t *slots, size_t count, intptr_t
     }
 }
 
-static int TVRelayImageCount(void) {
-    int count = _dyld_image_count();
-    if (gHiddenImageIndex >= 0 && gHiddenImageIndex < count) {
-        return count - 1;
+static BOOL TVRelayImageNameSuspicious(const char *name) {
+    if (!name) {
+        return NO;
     }
-    return count;
+    static const char *kTerms[] = {
+        "liblibtvrelay", "substrate", "substitute", "ellekit", "libhooker",
+        "tweakinject", "tweakloader", "frida", "cycript", "sslkillswitch",
+        "libjailbreak", "jailbreakd", "mobileguardiand", "libkrw", "libjbclient",
+        "rocketbootstrap", "appsync", "libprefs", "preferenceloader", "libmis",
+        "trollstore", "dopamine", "palera1n", "checkra1n", "unc0ver",
+        "cydia", "sileo", "zebra",
+    };
+    char buffer[512];
+    size_t len = strlen(name);
+    if (len >= sizeof(buffer)) {
+        len = sizeof(buffer) - 1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buffer[i] = (char)tolower((unsigned char)name[i]);
+    }
+    buffer[len] = '\0';
+    for (size_t i = 0; i < sizeof(kTerms) / sizeof(kTerms[0]); i++) {
+        if (strstr(buffer, kTerms[i]) != NULL) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void TVRelayRescanImages(void) {
+    int count = _dyld_image_count();
+    if (count > TVRELAY_MAX_IMAGES) {
+        count = TVRELAY_MAX_IMAGES;
+    }
+    int visible = 0;
+    for (int i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        BOOL hidden = NO;
+        if (name) {
+            if (gSelfImagePath && strstr(name, gSelfImagePath)) {
+                hidden = YES;
+            }
+            if (TVRelayImageNameSuspicious(name)) {
+                hidden = YES;
+            }
+        }
+        gHiddenImage[i] = hidden;
+        if (!hidden) {
+            visible += 1;
+        }
+    }
+    for (int i = count; i < TVRELAY_MAX_IMAGES; i++) {
+        gHiddenImage[i] = NO;
+    }
+    gScannedImageCount = count;
+    gVisibleImageCount = visible;
+}
+
+static void TVRelayEnsureImageScan(void) {
+    int count = _dyld_image_count();
+    if (count != gScannedImageCount) {
+        TVRelayRescanImages();
+    }
+}
+
+static int TVRelayOriginalIndex(uint32_t visibleIndex) {
+    int seen = 0;
+    for (int i = 0; i < gScannedImageCount; i++) {
+        if (gHiddenImage[i]) {
+            continue;
+        }
+        if ((uint32_t)seen == visibleIndex) {
+            return i;
+        }
+        seen += 1;
+    }
+    return -1;
+}
+
+static int TVRelayImageCount(void) {
+    TVRelayEnsureImageScan();
+    return gVisibleImageCount;
 }
 
 static const char *TVRelayImageName(uint32_t index) {
-    int count = _dyld_image_count();
-    if (gHiddenImageIndex >= 0 && (int)index >= gHiddenImageIndex) {
-        index += 1;
-    }
-    if ((int)index >= count) {
-        return NULL;
-    }
-    return _dyld_get_image_name(index);
+    TVRelayEnsureImageScan();
+    int original = TVRelayOriginalIndex(index);
+    return original >= 0 ? _dyld_get_image_name((uint32_t)original) : NULL;
 }
 
 static const struct mach_header *TVRelayImageHeader(uint32_t index) {
-    int count = _dyld_image_count();
-    if (gHiddenImageIndex >= 0 && (int)index >= gHiddenImageIndex) {
-        index += 1;
-    }
-    if ((int)index >= count) {
-        return NULL;
-    }
-    return _dyld_get_image_header(index);
+    TVRelayEnsureImageScan();
+    int original = TVRelayOriginalIndex(index);
+    return original >= 0 ? _dyld_get_image_header((uint32_t)original) : NULL;
 }
 
 static intptr_t TVRelayImageSlide(uint32_t index) {
-    int count = _dyld_image_count();
-    if (gHiddenImageIndex >= 0 && (int)index >= gHiddenImageIndex) {
-        index += 1;
-    }
-    if ((int)index >= count) {
-        return 0;
-    }
-    return _dyld_get_image_vmaddr_slide(index);
+    TVRelayEnsureImageScan();
+    int original = TVRelayOriginalIndex(index);
+    return original >= 0 ? _dyld_get_image_vmaddr_slide((uint32_t)original) : 0;
 }
 
 static void TVRelayFindImages(void) {
-    int count = _dyld_image_count();
-    const char *selfPath = NULL;
     Dl_info info;
     if (dladdr((void *)&TVRelayImageCount, &info)) {
-        selfPath = info.dli_fname;
+        gSelfImagePath = info.dli_fname;
     }
-    TVRelayLog(@"self image: %s", selfPath ? selfPath : "(nil)");
+    TVRelayLog(@"self image: %s", gSelfImagePath ? gSelfImagePath : "(nil)");
+    TVRelayRescanImages();
+    int count = _dyld_image_count();
     for (int i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
         const struct mach_header *header = _dyld_get_image_header(i);
-        if (!name || !header) {
-            continue;
-        }
-        if (selfPath && strstr(name, selfPath)) {
-            gHiddenImageIndex = i;
-        } else if (strstr(name, "liblibtvrelay")) {
-            gHiddenImageIndex = i;
-        }
-        if (header->filetype == MH_EXECUTE) {
+        if (header && header->filetype == MH_EXECUTE) {
             gMainSlide = _dyld_get_image_vmaddr_slide(i);
         }
     }
-    TVRelayLog(@"hidden image index: %d, main slide: %ld", gHiddenImageIndex, (long)gMainSlide);
+    TVRelayLog(@"hidden images: %d of %d, main slide: %ld",
+               count - gVisibleImageCount, count, (long)gMainSlide);
 }
 
 static void TVRelayHideLoadCommand(void) {
@@ -829,6 +888,85 @@ static int TVRelay_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
     return result;
 }
 
+static BOOL TVRelaySymbolHidden(const char *symbol) {
+    if (!symbol) {
+        return NO;
+    }
+    static const char *kTerms[] = {
+        "mshook", "msfind", "msimage", "mshookmessage", "substrate", "substitute",
+        "ellekit", "libhooker", "frida", "gum_", "cycript", "sslkillswitch",
+        "hook_message", "tweakinject", "tweakloader", "libkrw", "libjbclient",
+    };
+    char buffer[512];
+    size_t len = strlen(symbol);
+    if (len >= sizeof(buffer)) {
+        len = sizeof(buffer) - 1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buffer[i] = (char)tolower((unsigned char)symbol[i]);
+    }
+    buffer[len] = '\0';
+    for (size_t i = 0; i < sizeof(kTerms) / sizeof(kTerms[0]); i++) {
+        if (strstr(buffer, kTerms[i]) != NULL) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void *TVRelay_dlsym(void *handle, const char *symbol) {
+    if (TVRelaySymbolHidden(symbol)) {
+        return NULL;
+    }
+    return dlsym(handle, symbol);
+}
+
+static BOOL TVRelayClassNameHidden(const char *name) {
+    if (!name) {
+        return NO;
+    }
+    static const char *kTerms[] = {
+        "substrate", "mshook", "frida", "cycript", "ellekit", "libhooker",
+        "tweakinject", "sslkillswitch", "cydia", "sileo", "zebra", "jailbreak",
+    };
+    char buffer[512];
+    size_t len = strlen(name);
+    if (len >= sizeof(buffer)) {
+        len = sizeof(buffer) - 1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buffer[i] = (char)tolower((unsigned char)name[i]);
+    }
+    buffer[len] = '\0';
+    for (size_t i = 0; i < sizeof(kTerms) / sizeof(kTerms[0]); i++) {
+        if (strstr(buffer, kTerms[i]) != NULL) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static Class TVRelay_objc_getClass(const char *name) {
+    if (TVRelayClassNameHidden(name)) {
+        return Nil;
+    }
+    return objc_getClass(name);
+}
+
+static Class TVRelay_objc_lookUpClass(const char *name) {
+    if (TVRelayClassNameHidden(name)) {
+        return Nil;
+    }
+    return objc_lookUpClass(name);
+}
+
+static Class TVRelay_objc_getMetaClass(const char *name) {
+    if (TVRelayClassNameHidden(name)) {
+        return Nil;
+    }
+    return objc_getMetaClass(name);
+}
+
 static const uintptr_t kSlotImageCount[] = {0x104a201c0, 0x104c6af30};
 static const uintptr_t kSlotImageName[] = {0x104a201b0, 0x104c6af40};
 static const uintptr_t kSlotImageHeader[] = {0x104a201a8};
@@ -850,6 +988,10 @@ static const uintptr_t kSlotDlopen[] = {0x104a20538, 0x104c6b070, 0x104c6b4d0};
 static const uintptr_t kSlotDlopenPreflight[] = {0x104a20540, 0x104c6b100};
 static const uintptr_t kSlotSysctl[] = {0x104a21020, 0x104c6b020};
 static const uintptr_t kSlotSysctlbyname[] = {0x104a21028, 0x104c6b110};
+static const uintptr_t kSlotDlsym[] = {0x104a20548, 0x104c6af50, 0x104c6b4e8};
+static const uintptr_t kSlotObjcGetClass[] = {0x104a1fd70};
+static const uintptr_t kSlotObjcGetMetaClass[] = {0x104a1fd80};
+static const uintptr_t kSlotObjcLookUpClass[] = {0x104a1fdb0};
 
 #define TVRELAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
@@ -903,6 +1045,14 @@ static void TVRelayInstallAntiDetection(void) {
                           (void *)&sysctl, (void *)&TVRelay_sysctl);
     TVRelayPatchSlotArray(kSlotSysctlbyname, TVRELAY_COUNT(kSlotSysctlbyname), gMainSlide,
                           (void *)&sysctlbyname, (void *)&TVRelay_sysctlbyname);
+    TVRelayPatchSlotArray(kSlotDlsym, TVRELAY_COUNT(kSlotDlsym), gMainSlide,
+                          (void *)&dlsym, (void *)&TVRelay_dlsym);
+    TVRelayPatchSlotArray(kSlotObjcGetClass, TVRELAY_COUNT(kSlotObjcGetClass), gMainSlide,
+                          (void *)&objc_getClass, (void *)&TVRelay_objc_getClass);
+    TVRelayPatchSlotArray(kSlotObjcGetMetaClass, TVRELAY_COUNT(kSlotObjcGetMetaClass), gMainSlide,
+                          (void *)&objc_getMetaClass, (void *)&TVRelay_objc_getMetaClass);
+    TVRelayPatchSlotArray(kSlotObjcLookUpClass, TVRELAY_COUNT(kSlotObjcLookUpClass), gMainSlide,
+                          (void *)&objc_lookUpClass, (void *)&TVRelay_objc_lookUpClass);
 }
 
 /* NSFileManager hooks */
