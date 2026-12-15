@@ -54,6 +54,8 @@ static NSSet<NSString *> *gRemoveHeaders;
 static NSString *gForceScheme;
 static BOOL gLog;
 static BOOL gAntiDetect = YES;
+static BOOL gStripDeviceRisk = YES;
+static NSString *gDeviceRiskTokenOverride = nil;
 
 static BOOL gConfigAlertVisible = NO;
 static NSInteger gPresentRetries = 0;
@@ -85,6 +87,8 @@ static void TVRelayResetConfig(void) {
     gForceScheme = nil;
     gLog = NO;
     gAntiDetect = YES;
+    gStripDeviceRisk = YES;
+    gDeviceRiskTokenOverride = nil;
 }
 
 static void TVRelayLoadConfig(void) {
@@ -122,6 +126,15 @@ static void TVRelayLoadConfig(void) {
     TVRelayLog(@"config: %@", cfgPath);
     if ([cfg[@"anti_detect"] respondsToSelector:@selector(boolValue)]) {
         gAntiDetect = [cfg[@"anti_detect"] boolValue];
+    }
+    if ([cfg[@"strip_device_risk"] respondsToSelector:@selector(boolValue)]) {
+        gStripDeviceRisk = [cfg[@"strip_device_risk"] boolValue];
+    }
+    if ([cfg[@"device_risk_token_override"] isKindOfClass:[NSString class]]) {
+        NSString *override = cfg[@"device_risk_token_override"];
+        if (override.length) {
+            gDeviceRiskTokenOverride = override;
+        }
     }
 
     if ([cfg[@"force_scheme"] isKindOfClass:[NSString class]]) {
@@ -231,26 +244,128 @@ static NSURL *TVRelayRewriteURL(NSURL *url) {
     return url;
 }
 
+static BOOL TVRelayIsRiskTokenName(NSString *name) {
+    if (![name isKindOfClass:[NSString class]] || !name.length) {
+        return NO;
+    }
+    NSString *normalized = name.lowercaseString;
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"-" withString:@""];
+    normalized = [normalized stringByReplacingOccurrencesOfString:@"_" withString:@""];
+    return [normalized containsString:@"devicetoken"] ||
+           [normalized containsString:@"risktoken"] ||
+           [normalized containsString:@"devicerisk"];
+}
+
+static id TVRelayRewriteJSONValue(id value, BOOL *changed) {
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:[value count]];
+        for (id key in value) {
+            if ([key isKindOfClass:[NSString class]] && TVRelayIsRiskTokenName(key)) {
+                if (gDeviceRiskTokenOverride.length) {
+                    out[key] = gDeviceRiskTokenOverride;
+                    *changed = YES;
+                    continue;
+                }
+                if (gStripDeviceRisk) {
+                    *changed = YES;
+                    continue;
+                }
+            }
+            BOOL childChanged = NO;
+            id child = TVRelayRewriteJSONValue(value[key], &childChanged);
+            if (childChanged) {
+                *changed = YES;
+            }
+            out[key] = child;
+        }
+        return out;
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:[value count]];
+        for (id item in value) {
+            BOOL childChanged = NO;
+            id child = TVRelayRewriteJSONValue(item, &childChanged);
+            if (childChanged) {
+                *changed = YES;
+            }
+            [out addObject:child];
+        }
+        return out;
+    }
+    return value;
+}
+
+static NSData *TVRelayRewriteBodyData(NSData *data) {
+    if (!gStripDeviceRisk && !gDeviceRiskTokenOverride.length) {
+        return nil;
+    }
+    if (!data || data.length < 2) {
+        return nil;
+    }
+    const unsigned char *bytes = data.bytes;
+    if (bytes[0] != '{' && bytes[0] != '[') {
+        return nil;
+    }
+    id object = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingAllowFragments error:NULL];
+    if (![object isKindOfClass:[NSDictionary class]] && ![object isKindOfClass:[NSArray class]]) {
+        return nil;
+    }
+    BOOL changed = NO;
+    id stripped = TVRelayRewriteJSONValue(object, &changed);
+    if (!changed) {
+        return nil;
+    }
+    return [NSJSONSerialization dataWithJSONObject:stripped options:0 error:NULL];
+}
+
 static NSURLRequest *TVRelayRewriteRequest(NSURLRequest *request) {
     if (!request.URL || !request.URL.host.length) {
         return request;
     }
     NSString *host = request.URL.host.lowercaseString;
-    if (!gHostMap[host]) {
+    BOOL mapped = gHostMap[host] != nil;
+    BOOL appHost = [host isEqualToString:@"api.liblib.tv"] ||
+                   [host isEqualToString:@"appapi.libtv.com"] ||
+                   [host isEqualToString:@"im.liblib.tv"] ||
+                   [host hasSuffix:@".liblib.tv"];
+    if (!mapped && !appHost) {
         return request;
     }
 
     NSMutableURLRequest *copy = [request mutableCopy];
-    NSURL *rewritten = TVRelayRewriteURL(request.URL);
-    if (rewritten) {
-        copy.URL = rewritten;
-        [copy setValue:nil forHTTPHeaderField:@"Host"];
+    if (mapped) {
+        NSURL *rewritten = TVRelayRewriteURL(request.URL);
+        if (rewritten) {
+            copy.URL = rewritten;
+            [copy setValue:nil forHTTPHeaderField:@"Host"];
+        }
     }
+
     for (NSString *name in gHeaderMap) {
         [copy setValue:gHeaderMap[name] forHTTPHeaderField:name];
     }
     for (NSString *name in gRemoveHeaders) {
         [copy setValue:nil forHTTPHeaderField:name];
+    }
+
+    if (gStripDeviceRisk || gDeviceRiskTokenOverride.length) {
+        for (NSString *name in copy.allHTTPHeaderFields.allKeys) {
+            if (TVRelayIsRiskTokenName(name)) {
+                if (gDeviceRiskTokenOverride.length) {
+                    [copy setValue:gDeviceRiskTokenOverride forHTTPHeaderField:name];
+                } else if (gStripDeviceRisk) {
+                    [copy setValue:nil forHTTPHeaderField:name];
+                }
+            }
+        }
+        if (copy.HTTPBody.length) {
+            NSData *newBody = TVRelayRewriteBodyData(copy.HTTPBody);
+            if (newBody) {
+                copy.HTTPBody = newBody;
+                [copy setValue:nil forHTTPHeaderField:@"Content-Length"];
+                [copy setValue:nil forHTTPHeaderField:@"Content-MD5"];
+            }
+        }
     }
     return copy;
 }
@@ -375,6 +490,7 @@ static void TVRelaySaveAndApply(NSString *hostInput, NSString *keyInput) {
         @"log": @YES,
         @"force_scheme": @"https",
         @"anti_detect": @YES,
+        @"strip_device_risk": @YES,
         @"hosts": @{
             @"api.liblib.tv": host,
             @"appapi.libtv.com": host,
@@ -1224,14 +1340,19 @@ static NSURLSessionDataTask *TVRelay_dataTaskURLCompletion(id self, SEL _cmd, NS
     return gOrigDataTaskURLCompletion(self, _cmd, TVRelayRewriteURL(url), handler);
 }
 
+static NSData *TVRelayMaybeRewriteData(NSData *data) {
+    NSData *updated = TVRelayRewriteBodyData(data);
+    return updated ? updated : data;
+}
+
 static NSURLSessionUploadTask *TVRelay_uploadRequestData(id self, SEL _cmd, NSURLRequest *request, NSData *data) {
-    return gOrigUploadRequestData(self, _cmd, TVRelayRewriteRequest(request), data);
+    return gOrigUploadRequestData(self, _cmd, TVRelayRewriteRequest(request), TVRelayMaybeRewriteData(data));
 }
 
 static NSURLSessionUploadTask *TVRelay_uploadRequestDataCompletion(id self, SEL _cmd, NSURLRequest *request,
                                                                   NSData *data,
                                                                   void (^handler)(NSData *, NSURLResponse *, NSError *)) {
-    return gOrigUploadRequestDataCompletion(self, _cmd, TVRelayRewriteRequest(request), data, handler);
+    return gOrigUploadRequestDataCompletion(self, _cmd, TVRelayRewriteRequest(request), TVRelayMaybeRewriteData(data), handler);
 }
 
 static NSURLSessionUploadTask *TVRelay_uploadRequestFile(id self, SEL _cmd, NSURLRequest *request, NSURL *fileURL) {
