@@ -28,6 +28,7 @@
 #import <mach/mach.h>
 #import <mach/vm_region.h>
 #import <mach-o/dyld.h>
+#import <mach-o/dyld_images.h>
 #import <mach-o/loader.h>
 #import <sys/sysctl.h>
 #import <sys/proc.h>
@@ -809,6 +810,42 @@ static void TVRelayFindImages(void) {
                count - gVisibleImageCount, count, (long)gMainSlide);
 }
 
+static void TVRelayMaskDyldImageInfo(void) {
+    struct dyld_all_image_infos *infos =
+        (struct dyld_all_image_infos *)dlsym(RTLD_DEFAULT, "_dyld_all_image_infos");
+    if (!infos || !infos->infoArray || infos->infoArrayCount == 0) {
+        TVRelayLog(@"dyld_all_image_infos unavailable");
+        return;
+    }
+    static const char *kBenignPaths[] = {
+        "/System/Library/Frameworks/Foundation.framework/Foundation",
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+        "/System/Library/Frameworks/UIKit.framework/UIKit",
+        "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+        "/System/Library/Frameworks/CFNetwork.framework/CFNetwork",
+        "/System/Library/Frameworks/Security.framework/Security",
+        "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
+        "/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
+        "/usr/lib/libobjc.A.dylib",
+        "/usr/lib/libSystem.B.dylib",
+    };
+    int changed = 0;
+    uint32_t total = infos->infoArrayCount;
+    for (uint32_t i = 0; i < total; i++) {
+        const struct dyld_image_info *entry = &infos->infoArray[i];
+        const char *path = entry->imageFilePath;
+        if (!path) {
+            continue;
+        }
+        if (TVRelayImageNameSuspicious(path) || (gSelfImagePath && strstr(path, gSelfImagePath))) {
+            const char *replacement = kBenignPaths[changed % (sizeof(kBenignPaths) / sizeof(kBenignPaths[0]))];
+            TVRelayWritePointer((uintptr_t)&entry->imageFilePath, (void *)replacement);
+            changed += 1;
+        }
+    }
+    TVRelayLog(@"dyld image info masked: %d of %u", changed, total);
+}
+
 static void TVRelayHideLoadCommand(void) {
     const struct mach_header_64 *header = NULL;
     int count = _dyld_image_count();
@@ -952,6 +989,18 @@ static DIR *TVRelay_opendir(const char *path) {
     return opendir(path);
 }
 
+static struct dirent *TVRelay_readdir(DIR *dirp) {
+    for (;;) {
+        struct dirent *entry = readdir(dirp);
+        if (!entry) {
+            return NULL;
+        }
+        if (!TVRelayCStringHidden(entry->d_name)) {
+            return entry;
+        }
+    }
+}
+
 static ssize_t TVRelay_readlink(const char *path, char *buf, size_t size) {
     if (TVRelayCStringHidden(path)) {
         errno = ENOENT;
@@ -1064,6 +1113,20 @@ static void *TVRelay_dlsym(void *handle, const char *symbol) {
     if (TVRelaySymbolHidden(symbol)) {
         return NULL;
     }
+    if (symbol) {
+        if (strcmp(symbol, "_dyld_image_count") == 0) {
+            return (void *)&TVRelayImageCount;
+        }
+        if (strcmp(symbol, "_dyld_get_image_name") == 0) {
+            return (void *)&TVRelayImageName;
+        }
+        if (strcmp(symbol, "_dyld_get_image_header") == 0) {
+            return (void *)&TVRelayImageHeader;
+        }
+        if (strcmp(symbol, "_dyld_get_image_vmaddr_slide") == 0) {
+            return (void *)&TVRelayImageSlide;
+        }
+    }
     return dlsym(handle, symbol);
 }
 
@@ -1124,6 +1187,7 @@ static const uintptr_t kSlotFopen[] = {0x104a20620, 0x104c6af70, 0x104c6b8c8};
 static const uintptr_t kSlotOpen[] = {0x104a20aa0, 0x104c6b050};
 static const uintptr_t kSlotOpenat[] = {0x104a20aa8, 0x104c6b040};
 static const uintptr_t kSlotOpendir[] = {0x104a20ab0, 0x104c6aed0};
+static const uintptr_t kSlotReaddir[] = {0x104a20d50, 0x104c6aee0};
 static const uintptr_t kSlotReadlink[] = {0x104a20d58};
 static const uintptr_t kSlotRealpath[] = {0x104a20d78};
 static const uintptr_t kSlotFork[] = {0x104a20628, 0x104c6af90};
@@ -1146,6 +1210,7 @@ static void TVRelayInstallAntiDetection(void) {
         return;
     }
     TVRelayFindImages();
+    TVRelayMaskDyldImageInfo();
     TVRelayHideLoadCommand();
 
     TVRelayPatchSlotArray(kSlotImageCount, TVRELAY_COUNT(kSlotImageCount), gMainSlide,
@@ -1171,6 +1236,8 @@ static void TVRelayInstallAntiDetection(void) {
                           (void *)&openat, (void *)&TVRelay_openat);
     TVRelayPatchSlotArray(kSlotOpendir, TVRELAY_COUNT(kSlotOpendir), gMainSlide,
                           (void *)&opendir, (void *)&TVRelay_opendir);
+    TVRelayPatchSlotArray(kSlotReaddir, TVRELAY_COUNT(kSlotReaddir), gMainSlide,
+                          (void *)&readdir, (void *)&TVRelay_readdir);
     TVRelayPatchSlotArray(kSlotReadlink, TVRELAY_COUNT(kSlotReadlink), gMainSlide,
                           (void *)&readlink, (void *)&TVRelay_readlink);
     TVRelayPatchSlotArray(kSlotRealpath, TVRELAY_COUNT(kSlotRealpath), gMainSlide,
