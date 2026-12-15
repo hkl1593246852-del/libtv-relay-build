@@ -11,6 +11,7 @@ xcrun --sdk iphoneos clang \
   -dynamiclib \
   -fobjc-arc \
   -framework Foundation \
+  -framework UIKit \
   -install_name @executable_path/liblibtvrelay.dylib \
   -o liblibtvrelay.dylib \
   LibTVRelayHook.m
