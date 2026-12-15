@@ -502,9 +502,10 @@ static UIViewController *TVRelayTopViewController(void) {
 }
 
 static void TVRelayShowMessage(NSString *title, NSString *text) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         UIViewController *top = TVRelayTopViewController();
-        if (!top) {
+        if (!top || [top isKindOfClass:[UIAlertController class]] || top.isBeingPresented || top.isBeingDismissed) {
+            TVRelayLog(@"skip message presentation: %@", title);
             return;
         }
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
@@ -577,6 +578,10 @@ static void TVRelayPresentConfigAlert(void) {
         }
         gPresentRetries = 0;
 
+        if ([top isKindOfClass:[UIAlertController class]] || top.isBeingPresented || top.isBeingDismissed) {
+            return;
+        }
+
         NSString *host = gHostMap[@"api.liblib.tv"] ?: gHostMap.allValues.firstObject ?: @"";
         NSString *auth = gHeaderMap[@"authorization"] ?: @"";
         if ([auth.lowercaseString hasPrefix:@"bearer "]) {
@@ -607,10 +612,12 @@ static void TVRelayPresentConfigAlert(void) {
             gConfigAlertVisible = NO;
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            NSString *hostText = alert.textFields[0].text;
-            NSString *keyText = alert.textFields[1].text;
+            NSString *hostText = alert.textFields.firstObject.text;
+            NSString *keyText = alert.textFields.lastObject.text;
             gConfigAlertVisible = NO;
-            TVRelaySaveAndApply(hostText, keyText);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                TVRelaySaveAndApply(hostText, keyText);
+            });
         }]];
         [top presentViewController:alert animated:YES completion:nil];
     });
@@ -1553,36 +1560,6 @@ static void TVRelay_initDeviceOptions(id self, SEL _cmd, NSString *appKey, NSDic
     }
 }
 
-static id TVRelayEmptySecurityToken(void) {
-    Class tokenClass = NSClassFromString(@"SecurityToken");
-    if (!tokenClass) {
-        return nil;
-    }
-    @try {
-        id token = [[tokenClass alloc] init];
-        [token setValue:@(10000) forKey:@"code"];
-        [token setValue:@"" forKey:@"token"];
-        return token;
-    } @catch (NSException *exception) {
-        return nil;
-    }
-}
-
-static id TVRelay_getDeviceToken(id self, SEL _cmd) {
-    (void)self;
-    (void)_cmd;
-    TVRelayLog(@"SecurityDevice getDeviceToken forced empty");
-    return TVRelayEmptySecurityToken();
-}
-
-static id TVRelay_getDeviceTokenBiz(id self, SEL _cmd, id bizId) {
-    (void)self;
-    (void)_cmd;
-    (void)bizId;
-    TVRelayLog(@"SecurityDevice getDeviceToken: forced empty");
-    return TVRelayEmptySecurityToken();
-}
-
 static void TVRelayDisableAliyunRiskSDK(void) {
     if (!gAntiDetect || !gDisableDeviceRiskSDK) {
         return;
@@ -1597,11 +1574,7 @@ static void TVRelayDisableAliyunRiskSDK(void) {
                       (IMP)TVRelay_initDeviceOptions, &ignored);
     TVRelayReplaceIMP(cls, NSSelectorFromString(@"initDevice::"),
                       (IMP)TVRelay_initDeviceCallback, &ignored);
-    TVRelayReplaceIMP(cls, NSSelectorFromString(@"getDeviceToken"),
-                      (IMP)TVRelay_getDeviceToken, &ignored);
-    TVRelayReplaceIMP(cls, NSSelectorFromString(@"getDeviceToken:"),
-                      (IMP)TVRelay_getDeviceTokenBiz, &ignored);
-    TVRelayLog(@"SecurityDevice init and token methods hooked");
+    TVRelayLog(@"SecurityDevice init methods hooked");
 }
 
 static long long TVRelayProtectorZeroLongLong(id self, SEL _cmd) {
