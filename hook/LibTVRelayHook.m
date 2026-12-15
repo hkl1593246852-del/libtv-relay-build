@@ -423,6 +423,19 @@ static void TVRelayReplaceIMP(Class cls, SEL selector, IMP replacement, IMP *ori
     method_setImplementation(method, replacement);
 }
 
+static void TVRelayReplaceClassIMP(Class cls, SEL selector, IMP replacement, IMP *original) {
+    Method method = class_getClassMethod(cls, selector);
+    if (!method) {
+        TVRelayLog(@"missing class method %@ %@", cls, NSStringFromSelector(selector));
+        return;
+    }
+    IMP old = method_getImplementation(method);
+    if (original) {
+        *original = old;
+    }
+    method_setImplementation(method, replacement);
+}
+
 static NSString *TVRelayNormalizeHost(NSString *raw) {
     if (![raw isKindOfClass:[NSString class]]) {
         return nil;
@@ -1591,12 +1604,134 @@ static void TVRelayDisableAliyunRiskSDK(void) {
     TVRelayLog(@"SecurityDevice init and token methods hooked");
 }
 
+static long long TVRelayProtectorZeroLongLong(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 0;
+}
+
+static int TVRelayProtectorZeroInt(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return 0;
+}
+
+static void TVRelayProtectorVoid(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+}
+
+static BOOL TVRelayProtectorNO(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return NO;
+}
+
+static BOOL TVRelayProtectorYES(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return YES;
+}
+
+static id TVRelayProtectorEmptyArray(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return @[];
+}
+
+static int TVRelayProtectorMemoryCheck(id self, SEL _cmd, void *arg, unsigned int pageSize) {
+    (void)self;
+    (void)_cmd;
+    (void)arg;
+    (void)pageSize;
+    return 0;
+}
+
+static void TVRelayNeutralizeProtector(void) {
+    if (!gAntiDetect) {
+        return;
+    }
+
+    Class sanction = NSClassFromString(@"SanctionResurrectTeam");
+    if (sanction) {
+        TVRelayReplaceClassIMP(sanction, NSSelectorFromString(@"handlePiracyCasesBasic"),
+                               (IMP)TVRelayProtectorZeroLongLong, NULL);
+        TVRelayReplaceClassIMP(sanction, NSSelectorFromString(@"handlePiracyCasesAdvanced"),
+                               (IMP)TVRelayProtectorZeroLongLong, NULL);
+        TVRelayReplaceClassIMP(sanction, NSSelectorFromString(@"databaseIntegrityProcedures"),
+                               (IMP)TVRelayProtectorZeroLongLong, NULL);
+        TVRelayReplaceClassIMP(sanction, NSSelectorFromString(@"authenticateUserCredentialsOnLogin"),
+                               (IMP)TVRelayProtectorYES, NULL);
+        TVRelayLog(@"protector SanctionResurrectTeam hooked");
+    } else {
+        TVRelayLog(@"protector SanctionResurrectTeam missing");
+    }
+
+    Class observer = NSClassFromString(@"PSDNotifyPersistentObserver");
+    if (observer) {
+        TVRelayReplaceClassIMP(observer, NSSelectorFromString(@"startDelegateHookCheck"),
+                               (IMP)TVRelayProtectorVoid, NULL);
+        TVRelayReplaceClassIMP(observer, NSSelectorFromString(@"allowTentativeTransaction"),
+                               (IMP)TVRelayProtectorVoid, NULL);
+    }
+
+    Class probe = NSClassFromString(@"S7F2A9Probe");
+    if (probe) {
+        TVRelayReplaceClassIMP(probe, NSSelectorFromString(@"run"), (IMP)TVRelayProtectorVoid, NULL);
+    }
+
+    Class printer = NSClassFromString(@"PrinterPlatformizationManger");
+    if (printer) {
+        TVRelayReplaceIMP(printer, NSSelectorFromString(@"forceUpdateAlert"),
+                          (IMP)TVRelayProtectorVoid, NULL);
+        TVRelayReplaceIMP(printer, NSSelectorFromString(@"updateAlert"),
+                          (IMP)TVRelayProtectorVoid, NULL);
+    }
+
+    Class engine = NSClassFromString(@"UBGLuminationDelumEngine");
+    if (engine) {
+        TVRelayReplaceIMP(engine, NSSelectorFromString(@"checkMemoryTrickInteral:pageSize:"),
+                          (IMP)TVRelayProtectorMemoryCheck, NULL);
+    }
+
+    Class utility = NSClassFromString(@"LBIPUtilityBaseBox");
+    if (utility) {
+        TVRelayReplaceClassIMP(utility, NSSelectorFromString(@"getAllUncachedModules"),
+                               (IMP)TVRelayProtectorEmptyArray, NULL);
+        TVRelayReplaceClassIMP(utility, NSSelectorFromString(@"allSocketWithCSIPAndPorts"),
+                               (IMP)TVRelayProtectorVoid, NULL);
+        TVRelayReplaceClassIMP(utility, NSSelectorFromString(@"currentNetworkWithCSStatus"),
+                               (IMP)TVRelayProtectorNO, NULL);
+        TVRelayReplaceClassIMP(utility, NSSelectorFromString(@"stackFrameWithCSDictionary"),
+                               (IMP)TVRelayProtectorNO, NULL);
+        TVRelayReplaceClassIMP(utility, NSSelectorFromString(@"stackFrameWithCSLine"),
+                               (IMP)TVRelayProtectorNO, NULL);
+    }
+
+    Class decision = NSClassFromString(@"DecisionSupportSystem");
+    if (decision) {
+        TVRelayReplaceClassIMP(decision, NSSelectorFromString(@"LBCheckAssmblerInfo"),
+                               (IMP)TVRelayProtectorVoid, NULL);
+        TVRelayReplaceClassIMP(decision, NSSelectorFromString(@"LBCheckDisassmblerInfo"),
+                               (IMP)TVRelayProtectorVoid, NULL);
+    }
+
+    Class animator = NSClassFromString(@"QCPAnimatorController");
+    if (animator) {
+        TVRelayReplaceClassIMP(animator, NSSelectorFromString(@"hookPasteboard"),
+                               (IMP)TVRelayProtectorVoid, NULL);
+    }
+
+    TVRelayLog(@"protector hooks installed");
+}
+
 __attribute__((constructor))
 static void TVRelayInit(void) {
     @autoreleasepool {
         TVRelayLoadConfig();
         TVRelayInstallAntiDetection();
         TVRelayDisableAliyunRiskSDK();
+        TVRelayNeutralizeProtector();
         TVRelayInstallFileManagerHooks();
         TVRelayInstallUIKitHooks();
         TVRelayInstallSessionHooks();
