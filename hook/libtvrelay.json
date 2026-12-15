@@ -2,6 +2,7 @@
   "log": true,
   "force_scheme": "https",
   "anti_detect": true,
+  "strip_device_risk": true,
   "hosts": {
     "api.liblib.tv": "relay.example.com",
     "appapi.libtv.com": "relay.example.com",
