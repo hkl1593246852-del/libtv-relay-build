@@ -5,7 +5,7 @@
 //        -install_name @executable_path/Frameworks/liblibtvrelay.dylib
 //        -o liblibtvrelay.dylib LibTVRelayHook.m
 //
-// Config: libtvrelay.json in the app bundle (or Documents).
+// Config: libtvrelay.json in the App Documents folder (checked first) or the app bundle.
 //
 // {
 //   "log": true,
@@ -44,13 +44,13 @@ static void TVRelayLog(NSString *fmt, ...) {
 
 static void TVRelayLoadConfig(void) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
-    NSString *bundlePath = [[NSBundle mainBundle] pathForResource:@"libtvrelay" ofType:@"json"];
-    if (bundlePath.length) {
-        [paths addObject:bundlePath];
-    }
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (docs.length) {
         [paths addObject:[docs stringByAppendingPathComponent:@"libtvrelay.json"]];
+    }
+    NSString *bundlePath = [[NSBundle mainBundle] pathForResource:@"libtvrelay" ofType:@"json"];
+    if (bundlePath.length) {
+        [paths addObject:bundlePath];
     }
 
     NSDictionary *cfg = nil;
