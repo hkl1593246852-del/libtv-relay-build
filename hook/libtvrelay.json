@@ -1,0 +1,11 @@
+{
+  "log": true,
+  "force_scheme": "https",
+  "hosts": {
+    "api.liblib.tv": "relay.example.com",
+    "appapi.libtv.com": "relay.example.com",
+    "im.liblib.tv": "relay.example.com"
+  },
+  "headers": {},
+  "remove_headers": []
+}
