@@ -1,5 +1,5 @@
 // LibTVRelayHook.m
-// Runtime host/header rewrite for the LibTV iOS client (arm64, iOS 15.6+).
+// Host/header rewrite + anti-detection for the LibTV iOS client (arm64, iOS 15.6+).
 // Build: xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.6
 //        -dynamiclib -fobjc-arc -framework Foundation -framework UIKit
 //        -install_name @executable_path/Frameworks/liblibtvrelay.dylib
@@ -10,6 +10,7 @@
 // {
 //   "log": true,
 //   "force_scheme": "https",
+//   "anti_detect": true,
 //   "hosts": {
 //     "api.liblib.tv": "relay.example.com",
 //     "appapi.libtv.com": "relay.example.com",
@@ -24,20 +25,44 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <mach/mach.h>
+#import <mach/mach_vm.h>
+#import <mach/vm_region.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <sys/sysctl.h>
+#import <sys/proc.h>
+#import <sys/stat.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <stdio.h>
+#import <dirent.h>
+#import <errno.h>
+#import <dlfcn.h>
 #import <stdarg.h>
+#import <string.h>
+#import <stdlib.h>
+#import <ctype.h>
 #import <dispatch/dispatch.h>
+
+#ifndef P_TRACED
+#define P_TRACED 0x00080000
+#endif
 
 static NSDictionary<NSString *, NSString *> *gHostMap;
 static NSDictionary<NSString *, NSString *> *gHeaderMap;
 static NSSet<NSString *> *gRemoveHeaders;
 static NSString *gForceScheme;
 static BOOL gLog;
+static BOOL gAntiDetect = YES;
 
 static BOOL gConfigAlertVisible = NO;
 static NSInteger gPresentRetries = 0;
 static BOOL gSetupScheduled = NO;
 static CFAbsoluteTime gRelayTouchStart = 0;
 static BOOL gRelayGestureFired = NO;
+static int gHiddenImageIndex = -1;
+static intptr_t gMainSlide = 0;
 
 static void TVRelayLog(NSString *fmt, ...) {
     if (!gLog) {
@@ -56,6 +81,7 @@ static void TVRelayResetConfig(void) {
     gRemoveHeaders = [NSSet set];
     gForceScheme = nil;
     gLog = NO;
+    gAntiDetect = YES;
 }
 
 static void TVRelayLoadConfig(void) {
@@ -91,6 +117,9 @@ static void TVRelayLoadConfig(void) {
 
     gLog = [cfg[@"log"] boolValue];
     TVRelayLog(@"config: %@", cfgPath);
+    if ([cfg[@"anti_detect"] respondsToSelector:@selector(boolValue)]) {
+        gAntiDetect = [cfg[@"anti_detect"] boolValue];
+    }
 
     if ([cfg[@"force_scheme"] isKindOfClass:[NSString class]]) {
         gForceScheme = cfg[@"force_scheme"];
@@ -132,7 +161,8 @@ static void TVRelayLoadConfig(void) {
     }
     gRemoveHeaders = remove;
 
-    TVRelayLog(@"loaded hosts=%@ headers=%@ remove=%@", gHostMap, gHeaderMap.allKeys, gRemoveHeaders);
+    TVRelayLog(@"loaded hosts=%@ headers=%@ remove=%@ anti_detect=%d",
+               gHostMap, gHeaderMap.allKeys, gRemoveHeaders, gAntiDetect ? 1 : 0);
 }
 
 static NSURL *TVRelayRewriteURL(NSURL *url) {
@@ -232,6 +262,19 @@ static void TVRelaySwizzle(Class cls, SEL original, SEL replacement) {
     }
 }
 
+static void TVRelayReplaceIMP(Class cls, SEL selector, IMP replacement, IMP *original) {
+    Method method = class_getInstanceMethod(cls, selector);
+    if (!method) {
+        TVRelayLog(@"missing method %@ %@", cls, NSStringFromSelector(selector));
+        return;
+    }
+    IMP old = method_getImplementation(method);
+    if (original) {
+        *original = old;
+    }
+    method_setImplementation(method, replacement);
+}
+
 static NSString *TVRelayNormalizeHost(NSString *raw) {
     if (![raw isKindOfClass:[NSString class]]) {
         return nil;
@@ -328,6 +371,7 @@ static void TVRelaySaveAndApply(NSString *hostInput, NSString *keyInput) {
     NSDictionary *json = @{
         @"log": @YES,
         @"force_scheme": @"https",
+        @"anti_detect": @YES,
         @"hosts": @{
             @"api.liblib.tv": host,
             @"appapi.libtv.com": host,
@@ -409,116 +453,536 @@ static void TVRelayPresentConfigAlert(void) {
     });
 }
 
-@interface NSURLSession (LibTVRelay)
-- (NSURLSessionDataTask *)relay_dataTaskWithRequest:(NSURLRequest *)request;
-- (NSURLSessionDataTask *)relay_dataTaskWithRequest:(NSURLRequest *)request
-                                   completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler;
-- (NSURLSessionDataTask *)relay_dataTaskWithURL:(NSURL *)url;
-- (NSURLSessionDataTask *)relay_dataTaskWithURL:(NSURL *)url
-                               completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler;
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData;
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request
-                                               fromData:(NSData *)bodyData
-                                      completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler;
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL;
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request
-                                               fromFile:(NSURL *)fileURL
-                                      completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler;
-- (NSURLSessionUploadTask *)relay_uploadTaskWithStreamedRequest:(NSURLRequest *)request;
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithRequest:(NSURLRequest *)request;
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithRequest:(NSURLRequest *)request
-                                           completionHandler:(void (^)(NSURL *location, NSURLResponse *response, NSError *error))completionHandler;
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithURL:(NSURL *)url;
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithURL:(NSURL *)url
-                                       completionHandler:(void (^)(NSURL *location, NSURLResponse *response, NSError *error))completionHandler;
-- (NSURLSessionWebSocketTask *)relay_webSocketTaskWithRequest:(NSURLRequest *)request;
-- (NSURLSessionWebSocketTask *)relay_webSocketTaskWithURL:(NSURL *)url;
-- (NSURLSessionWebSocketTask *)relay_webSocketTaskWithURL:(NSURL *)url protocols:(NSArray<NSString *> *)protocols;
-@end
+/* ------------------------------------------------------------------ */
+/* Anti-detection                                                      */
+/* ------------------------------------------------------------------ */
 
-@implementation NSURLSession (LibTVRelay)
-
-- (NSURLSessionDataTask *)relay_dataTaskWithRequest:(NSURLRequest *)request {
-    return [self relay_dataTaskWithRequest:TVRelayRewriteRequest(request)];
+static BOOL TVRelayCStringHidden(const char *path) {
+    if (!path) {
+        return NO;
+    }
+    static const char *kHidden[] = {
+        "frida", "cydia", "sileo", "zebra", "substrate", "substitute",
+        "ellekit", "libhooker", "tweakinject", "var/jb", "/usr/sbin/sshd",
+        "/bin/bash", "/etc/apt", "/var/lib/apt", "/var/lib/dpkg", "/etc/dpkg",
+        "jailbreak", "liblibtvrelay", "libtvrelay.json", "libtvrelay",
+        "mobileguardiand", "amfid", "jailbreakd", "unc0ver", "checkra1n",
+        "palera1n", "dopamine", "trollstore", "trollstorehelper",
+    };
+    char buffer[1024];
+    size_t len = strlen(path);
+    if (len >= sizeof(buffer)) {
+        len = sizeof(buffer) - 1;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buffer[i] = (char)tolower((unsigned char)path[i]);
+    }
+    buffer[len] = '\0';
+    for (size_t i = 0; i < sizeof(kHidden) / sizeof(kHidden[0]); i++) {
+        if (strstr(buffer, kHidden[i]) != NULL) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
-- (NSURLSessionDataTask *)relay_dataTaskWithRequest:(NSURLRequest *)request
-                                   completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self relay_dataTaskWithRequest:TVRelayRewriteRequest(request) completionHandler:completionHandler];
+static BOOL TVRelayNSStringHidden(NSString *path) {
+    if (![path isKindOfClass:[NSString class]] || !path.length) {
+        return NO;
+    }
+    return TVRelayCStringHidden(path.UTF8String);
 }
 
-- (NSURLSessionDataTask *)relay_dataTaskWithURL:(NSURL *)url {
-    return [self relay_dataTaskWithURL:TVRelayRewriteURL(url)];
+static void TVRelayWritePointer(uintptr_t address, void *value) {
+    vm_size_t pageSize = vm_page_size ? vm_page_size : 4096;
+    mach_vm_address_t page = (mach_vm_address_t)address & ~(mach_vm_address_t)(pageSize - 1);
+
+    vm_region_basic_info_data_64_t info;
+    vm_size_t regionSize = 0;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t objectName = MACH_PORT_NULL;
+    mach_vm_address_t region = page;
+    vm_prot_t original = VM_PROT_READ | VM_PROT_WRITE;
+
+    if (mach_vm_region(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t)&info, &count, &objectName) == KERN_SUCCESS) {
+        original = info.protection;
+    }
+
+    kern_return_t kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
+                                       original | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
+                             VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+    }
+    if (kr != KERN_SUCCESS) {
+        TVRelayLog(@"vm_protect failed at %p (kr=%d)", (void *)address, kr);
+        return;
+    }
+
+    *(void * volatile *)address = value;
+    mach_vm_protect(mach_task_self(), page, pageSize, false, original);
 }
 
-- (NSURLSessionDataTask *)relay_dataTaskWithURL:(NSURL *)url
-                               completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self relay_dataTaskWithURL:TVRelayRewriteURL(url) completionHandler:completionHandler];
+static void TVRelayPatchSlotArray(const uintptr_t *slots, size_t count, intptr_t slide,
+                                  void *expected, void *replacement) {
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t address = slots[i] + (uintptr_t)slide;
+        void *current = *(void * volatile *)address;
+        if (current == expected) {
+            TVRelayWritePointer(address, replacement);
+            TVRelayLog(@"patched slot %p -> %p", (void *)address, replacement);
+        } else if (current != replacement) {
+            TVRelayLog(@"slot %p has unexpected value %p, skipped", (void *)address, current);
+        }
+    }
 }
 
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData {
-    return [self relay_uploadTaskWithRequest:TVRelayRewriteRequest(request) fromData:bodyData];
+static int TVRelayImageCount(void) {
+    int count = _dyld_image_count();
+    if (gHiddenImageIndex >= 0 && gHiddenImageIndex < count) {
+        return count - 1;
+    }
+    return count;
 }
 
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request
-                                               fromData:(NSData *)bodyData
-                                      completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self relay_uploadTaskWithRequest:TVRelayRewriteRequest(request) fromData:bodyData completionHandler:completionHandler];
+static const char *TVRelayImageName(uint32_t index) {
+    int count = _dyld_image_count();
+    if (gHiddenImageIndex >= 0 && (int)index >= gHiddenImageIndex) {
+        index += 1;
+    }
+    if ((int)index >= count) {
+        return NULL;
+    }
+    return _dyld_get_image_name(index);
 }
 
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL {
-    return [self relay_uploadTaskWithRequest:TVRelayRewriteRequest(request) fromFile:fileURL];
+static const struct mach_header *TVRelayImageHeader(uint32_t index) {
+    int count = _dyld_image_count();
+    if (gHiddenImageIndex >= 0 && (int)index >= gHiddenImageIndex) {
+        index += 1;
+    }
+    if ((int)index >= count) {
+        return NULL;
+    }
+    return _dyld_get_image_header(index);
 }
 
-- (NSURLSessionUploadTask *)relay_uploadTaskWithRequest:(NSURLRequest *)request
-                                               fromFile:(NSURL *)fileURL
-                                      completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
-    return [self relay_uploadTaskWithRequest:TVRelayRewriteRequest(request) fromFile:fileURL completionHandler:completionHandler];
+static intptr_t TVRelayImageSlide(uint32_t index) {
+    int count = _dyld_image_count();
+    if (gHiddenImageIndex >= 0 && (int)index >= gHiddenImageIndex) {
+        index += 1;
+    }
+    if ((int)index >= count) {
+        return 0;
+    }
+    return _dyld_get_image_vmaddr_slide(index);
 }
 
-- (NSURLSessionUploadTask *)relay_uploadTaskWithStreamedRequest:(NSURLRequest *)request {
-    return [self relay_uploadTaskWithStreamedRequest:TVRelayRewriteRequest(request)];
+static void TVRelayFindImages(void) {
+    int count = _dyld_image_count();
+    const char *selfPath = NULL;
+    Dl_info info;
+    if (dladdr((void *)&TVRelayImageCount, &info)) {
+        selfPath = info.dli_fname;
+    }
+    TVRelayLog(@"self image: %s", selfPath ? selfPath : "(nil)");
+    for (int i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        const struct mach_header *header = _dyld_get_image_header(i);
+        if (!name || !header) {
+            continue;
+        }
+        if (selfPath && strstr(name, selfPath)) {
+            gHiddenImageIndex = i;
+        } else if (strstr(name, "liblibtvrelay")) {
+            gHiddenImageIndex = i;
+        }
+        if (header->filetype == MH_EXECUTE) {
+            gMainSlide = _dyld_get_image_vmaddr_slide(i);
+        }
+    }
+    TVRelayLog(@"hidden image index: %d, main slide: %ld", gHiddenImageIndex, (long)gMainSlide);
 }
 
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithRequest:(NSURLRequest *)request {
-    return [self relay_downloadTaskWithRequest:TVRelayRewriteRequest(request)];
+static void TVRelayHideLoadCommand(void) {
+    const struct mach_header_64 *header = NULL;
+    int count = _dyld_image_count();
+    for (int i = 0; i < count; i++) {
+        const struct mach_header_64 *candidate = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (candidate && candidate->filetype == MH_EXECUTE) {
+            header = candidate;
+            break;
+        }
+    }
+    if (!header) {
+        return;
+    }
+    struct mach_header_64 *mutableHeader = (struct mach_header_64 *)header;
+    uintptr_t headerAddress = (uintptr_t)mutableHeader;
+    uint32_t ncmds = mutableHeader->ncmds;
+    uint32_t sizeofcmds = mutableHeader->sizeofcmds;
+    uintptr_t commandsBase = headerAddress + sizeof(struct mach_header_64);
+    uintptr_t target = 0;
+    uint32_t targetSize = 0;
+
+    for (uint32_t i = 0; i < ncmds; i++) {
+        struct load_command *cmd = (struct load_command *)(commandsBase + 0);
+        (void)cmd;
+        break;
+    }
+
+    uintptr_t cursor = commandsBase;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        struct load_command *cmd = (struct load_command *)cursor;
+        if (cmd->cmdsize < sizeof(struct load_command)) {
+            break;
+        }
+        if (cmd->cmd == LC_LOAD_DYLIB) {
+            struct dylib_command *dylib = (struct dylib_command *)cmd;
+            const char *name = (const char *)(cursor + dylib->dylib.name.offset);
+            if (name && strstr(name, "liblibtvrelay")) {
+                target = cursor;
+                targetSize = cmd->cmdsize;
+                break;
+            }
+        }
+        cursor += cmd->cmdsize;
+    }
+    if (!target || !targetSize) {
+        return;
+    }
+
+    vm_size_t pageSize = vm_page_size ? vm_page_size : 4096;
+    mach_vm_address_t page = (mach_vm_address_t)headerAddress & ~(mach_vm_address_t)(pageSize - 1);
+    vm_region_basic_info_data_64_t info;
+    vm_size_t regionSize = 0;
+    mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t objectName = MACH_PORT_NULL;
+    mach_vm_address_t region = page;
+    vm_prot_t original = VM_PROT_READ | VM_PROT_EXECUTE;
+    if (mach_vm_region(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+                       (vm_region_info_t)&info, &infoCount, &objectName) == KERN_SUCCESS) {
+        original = info.protection;
+    }
+    kern_return_t kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
+                                       original | VM_PROT_WRITE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        return;
+    }
+
+    uintptr_t commandsEnd = commandsBase + sizeofcmds;
+    size_t tail = (size_t)(commandsEnd - (target + targetSize));
+    if (tail > 0) {
+        memmove((void *)target, (void *)(target + targetSize), tail);
+    }
+    memset((void *)(commandsEnd - targetSize), 0, targetSize);
+    mutableHeader->ncmds = ncmds - 1;
+    mutableHeader->sizeofcmds = sizeofcmds - targetSize;
+
+    mach_vm_protect(mach_task_self(), page, pageSize, false, original);
+    TVRelayLog(@"removed own LC_LOAD_DYLIB from in-memory header");
 }
 
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithRequest:(NSURLRequest *)request
-                                           completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    return [self relay_downloadTaskWithRequest:TVRelayRewriteRequest(request) completionHandler:completionHandler];
+static int TVRelay_access(const char *path, int mode) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return access(path, mode);
 }
 
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithURL:(NSURL *)url {
-    return [self relay_downloadTaskWithURL:TVRelayRewriteURL(url)];
+static int TVRelay_stat(const char *path, struct stat *buf) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return stat(path, buf);
 }
 
-- (NSURLSessionDownloadTask *)relay_downloadTaskWithURL:(NSURL *)url
-                                       completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
-    return [self relay_downloadTaskWithURL:TVRelayRewriteURL(url) completionHandler:completionHandler];
+static int TVRelay_lstat(const char *path, struct stat *buf) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return lstat(path, buf);
 }
 
-- (NSURLSessionWebSocketTask *)relay_webSocketTaskWithRequest:(NSURLRequest *)request {
-    return [self relay_webSocketTaskWithRequest:TVRelayRewriteRequest(request)];
+static FILE *TVRelay_fopen(const char *path, const char *mode) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return NULL;
+    }
+    return fopen(path, mode);
 }
 
-- (NSURLSessionWebSocketTask *)relay_webSocketTaskWithURL:(NSURL *)url {
-    return [self relay_webSocketTaskWithURL:TVRelayRewriteURL(url)];
+static int TVRelay_open(const char *path, int oflag, ...) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    return open(path, oflag, mode);
 }
 
-- (NSURLSessionWebSocketTask *)relay_webSocketTaskWithURL:(NSURL *)url protocols:(NSArray<NSString *> *)protocols {
-    return [self relay_webSocketTaskWithURL:TVRelayRewriteURL(url) protocols:protocols];
+static int TVRelay_openat(int dirfd, const char *path, int oflag, ...) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    mode_t mode = 0;
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+    }
+    return openat(dirfd, path, oflag, mode);
 }
 
-@end
+static DIR *TVRelay_opendir(const char *path) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return NULL;
+    }
+    return opendir(path);
+}
 
-@interface UIApplication (LibTVRelay)
-- (void)relay_sendEvent:(UIEvent *)event;
-@end
+static ssize_t TVRelay_readlink(const char *path, char *buf, size_t size) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return -1;
+    }
+    return readlink(path, buf, size);
+}
 
-@implementation UIApplication (LibTVRelay)
+static char *TVRelay_realpath(const char *path, char *resolved) {
+    if (TVRelayCStringHidden(path)) {
+        errno = ENOENT;
+        return NULL;
+    }
+    return realpath(path, resolved);
+}
 
-- (void)relay_sendEvent:(UIEvent *)event {
+static int TVRelay_fork(void) {
+    errno = EPERM;
+    return -1;
+}
+
+static pid_t TVRelay_getppid(void) {
+    return 1;
+}
+
+static FILE *TVRelay_popen(const char *command, const char *mode) {
+    (void)command;
+    (void)mode;
+    errno = EPERM;
+    return NULL;
+}
+
+static char *TVRelay_getenv(const char *name) {
+    if (name) {
+        if (strcmp(name, "DYLD_INSERT_LIBRARIES") == 0 ||
+            strcmp(name, "DYLD_LIBRARY_PATH") == 0 ||
+            strcmp(name, "DYLD_IMAGE_LIST") == 0 ||
+            strcasecmp(name, "FRIDA_AGENT_PATH") == 0 ||
+            strcasecmp(name, "FRIDA_SCRIPT") == 0) {
+            return NULL;
+        }
+    }
+    return getenv(name);
+}
+
+static void *TVRelay_dlopen(const char *path, int mode) {
+    if (TVRelayCStringHidden(path)) {
+        return NULL;
+    }
+    return dlopen(path, mode);
+}
+
+static int TVRelay_dlopen_preflight(const char *path) {
+    if (TVRelayCStringHidden(path)) {
+        return 0;
+    }
+    return dlopen_preflight(path);
+}
+
+static int TVRelay_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
+                          void *newp, size_t newlen) {
+    int result = sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+    if (result == 0 && oldp && oldlenp && namelen >= 3 &&
+        name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID &&
+        *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc *info = (struct kinfo_proc *)oldp;
+        info->kp_proc.p_flag &= ~P_TRACED;
+    }
+    return result;
+}
+
+static int TVRelay_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
+                                void *newp, size_t newlen) {
+    int result = sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    if (result == 0 && name && oldp && oldlenp && strcmp(name, "kern.proc.pid") == 0 &&
+        *oldlenp >= sizeof(struct kinfo_proc)) {
+        struct kinfo_proc *info = (struct kinfo_proc *)oldp;
+        info->kp_proc.p_flag &= ~P_TRACED;
+    }
+    return result;
+}
+
+static const uintptr_t kSlotImageCount[] = {0x104a201c0, 0x104c6af30};
+static const uintptr_t kSlotImageName[] = {0x104a201b0, 0x104c6af40};
+static const uintptr_t kSlotImageHeader[] = {0x104a201a8};
+static const uintptr_t kSlotImageSlide[] = {0x104a201b8};
+static const uintptr_t kSlotAccess[] = {0x104a20230, 0x104c6aea0, 0x104c6bcb0};
+static const uintptr_t kSlotStat[] = {0x104a20ef8, 0x104c6aeb0};
+static const uintptr_t kSlotLstat[] = {0x104a208f8, 0x104c6aec0};
+static const uintptr_t kSlotFopen[] = {0x104a20620, 0x104c6af70, 0x104c6b8c8};
+static const uintptr_t kSlotOpen[] = {0x104a20aa0, 0x104c6b050};
+static const uintptr_t kSlotOpenat[] = {0x104a20aa8, 0x104c6b040};
+static const uintptr_t kSlotOpendir[] = {0x104a20ab0, 0x104c6aed0};
+static const uintptr_t kSlotReadlink[] = {0x104a20d58};
+static const uintptr_t kSlotRealpath[] = {0x104a20d78};
+static const uintptr_t kSlotFork[] = {0x104a20628, 0x104c6af90};
+static const uintptr_t kSlotGetppid[] = {0x104a20760, 0x104c6b0f0};
+static const uintptr_t kSlotPopen[] = {0x104a20b28, 0x104c6b030};
+static const uintptr_t kSlotGetenv[] = {0x104a206f8, 0x104c6af80};
+static const uintptr_t kSlotDlopen[] = {0x104a20538, 0x104c6b070, 0x104c6b4d0};
+static const uintptr_t kSlotDlopenPreflight[] = {0x104a20540, 0x104c6b100};
+static const uintptr_t kSlotSysctl[] = {0x104a21020, 0x104c6b020};
+static const uintptr_t kSlotSysctlbyname[] = {0x104a21028, 0x104c6b110};
+
+#define TVRELAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+static void TVRelayInstallAntiDetection(void) {
+    if (!gAntiDetect) {
+        return;
+    }
+    TVRelayFindImages();
+    TVRelayHideLoadCommand();
+
+    TVRelayPatchSlotArray(kSlotImageCount, TVRELAY_COUNT(kSlotImageCount), gMainSlide,
+                          (void *)&_dyld_image_count, (void *)&TVRelayImageCount);
+    TVRelayPatchSlotArray(kSlotImageName, TVRELAY_COUNT(kSlotImageName), gMainSlide,
+                          (void *)&_dyld_get_image_name, (void *)&TVRelayImageName);
+    TVRelayPatchSlotArray(kSlotImageHeader, TVRELAY_COUNT(kSlotImageHeader), gMainSlide,
+                          (void *)&_dyld_get_image_header, (void *)&TVRelayImageHeader);
+    TVRelayPatchSlotArray(kSlotImageSlide, TVRELAY_COUNT(kSlotImageSlide), gMainSlide,
+                          (void *)&_dyld_get_image_vmaddr_slide, (void *)&TVRelayImageSlide);
+
+    TVRelayPatchSlotArray(kSlotAccess, TVRELAY_COUNT(kSlotAccess), gMainSlide,
+                          (void *)&access, (void *)&TVRelay_access);
+    TVRelayPatchSlotArray(kSlotStat, TVRELAY_COUNT(kSlotStat), gMainSlide,
+                          (void *)&stat, (void *)&TVRelay_stat);
+    TVRelayPatchSlotArray(kSlotLstat, TVRELAY_COUNT(kSlotLstat), gMainSlide,
+                          (void *)&lstat, (void *)&TVRelay_lstat);
+    TVRelayPatchSlotArray(kSlotFopen, TVRELAY_COUNT(kSlotFopen), gMainSlide,
+                          (void *)&fopen, (void *)&TVRelay_fopen);
+    TVRelayPatchSlotArray(kSlotOpen, TVRELAY_COUNT(kSlotOpen), gMainSlide,
+                          (void *)&open, (void *)&TVRelay_open);
+    TVRelayPatchSlotArray(kSlotOpenat, TVRELAY_COUNT(kSlotOpenat), gMainSlide,
+                          (void *)&openat, (void *)&TVRelay_openat);
+    TVRelayPatchSlotArray(kSlotOpendir, TVRELAY_COUNT(kSlotOpendir), gMainSlide,
+                          (void *)&opendir, (void *)&TVRelay_opendir);
+    TVRelayPatchSlotArray(kSlotReadlink, TVRELAY_COUNT(kSlotReadlink), gMainSlide,
+                          (void *)&readlink, (void *)&TVRelay_readlink);
+    TVRelayPatchSlotArray(kSlotRealpath, TVRELAY_COUNT(kSlotRealpath), gMainSlide,
+                          (void *)&realpath, (void *)&TVRelay_realpath);
+    TVRelayPatchSlotArray(kSlotFork, TVRELAY_COUNT(kSlotFork), gMainSlide,
+                          (void *)&fork, (void *)&TVRelay_fork);
+    TVRelayPatchSlotArray(kSlotGetppid, TVRELAY_COUNT(kSlotGetppid), gMainSlide,
+                          (void *)&getppid, (void *)&TVRelay_getppid);
+    TVRelayPatchSlotArray(kSlotPopen, TVRELAY_COUNT(kSlotPopen), gMainSlide,
+                          (void *)&popen, (void *)&TVRelay_popen);
+    TVRelayPatchSlotArray(kSlotGetenv, TVRELAY_COUNT(kSlotGetenv), gMainSlide,
+                          (void *)&getenv, (void *)&TVRelay_getenv);
+    TVRelayPatchSlotArray(kSlotDlopen, TVRELAY_COUNT(kSlotDlopen), gMainSlide,
+                          (void *)&dlopen, (void *)&TVRelay_dlopen);
+    TVRelayPatchSlotArray(kSlotDlopenPreflight, TVRELAY_COUNT(kSlotDlopenPreflight), gMainSlide,
+                          (void *)&dlopen_preflight, (void *)&TVRelay_dlopen_preflight);
+    TVRelayPatchSlotArray(kSlotSysctl, TVRELAY_COUNT(kSlotSysctl), gMainSlide,
+                          (void *)&sysctl, (void *)&TVRelay_sysctl);
+    TVRelayPatchSlotArray(kSlotSysctlbyname, TVRELAY_COUNT(kSlotSysctlbyname), gMainSlide,
+                          (void *)&sysctlbyname, (void *)&TVRelay_sysctlbyname);
+}
+
+/* NSFileManager hooks */
+typedef BOOL (*TVFileExistsFn)(id, SEL, NSString *);
+typedef BOOL (*TVFileExistsDirFn)(id, SEL, NSString *, BOOL *);
+typedef NSArray *(*TVContentsFn)(id, SEL, NSString *, NSError **);
+typedef NSDictionary *(*TVAttributesFn)(id, SEL, NSString *, NSError **);
+
+static TVFileExistsFn gOrigFileExists;
+static TVFileExistsDirFn gOrigFileExistsDir;
+static TVContentsFn gOrigContentsOfDir;
+static TVAttributesFn gOrigAttributes;
+
+static BOOL TVRelay_fileExists(id self, SEL _cmd, NSString *path) {
+    if (TVRelayNSStringHidden(path)) {
+        return NO;
+    }
+    return gOrigFileExists(self, _cmd, path);
+}
+
+static BOOL TVRelay_fileExistsDir(id self, SEL _cmd, NSString *path, BOOL *isDirectory) {
+    if (TVRelayNSStringHidden(path)) {
+        if (isDirectory) {
+            *isDirectory = NO;
+        }
+        return NO;
+    }
+    return gOrigFileExistsDir(self, _cmd, path, isDirectory);
+}
+
+static NSArray *TVRelay_contentsOfDir(id self, SEL _cmd, NSString *path, NSError **error) {
+    NSArray *items = gOrigContentsOfDir(self, _cmd, path, error);
+    if (!items) {
+        return items;
+    }
+    NSMutableArray *filtered = [NSMutableArray arrayWithCapacity:items.count];
+    for (NSString *name in items) {
+        if (TVRelayNSStringHidden(name)) {
+            continue;
+        }
+        [filtered addObject:name];
+    }
+    return filtered;
+}
+
+static NSDictionary *TVRelay_attributesOfItem(id self, SEL _cmd, NSString *path, NSError **error) {
+    if (TVRelayNSStringHidden(path)) {
+        if (error) {
+            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
+        }
+        return nil;
+    }
+    return gOrigAttributes(self, _cmd, path, error);
+}
+
+static void TVRelayInstallFileManagerHooks(void) {
+    Class cls = objc_getClass("NSFileManager");
+    if (!cls) {
+        return;
+    }
+    TVRelayReplaceIMP(cls, @selector(fileExistsAtPath:), (IMP)TVRelay_fileExists, (IMP *)&gOrigFileExists);
+    TVRelayReplaceIMP(cls, @selector(fileExistsAtPath:isDirectory:), (IMP)TVRelay_fileExistsDir, (IMP *)&gOrigFileExistsDir);
+    TVRelayReplaceIMP(cls, @selector(contentsOfDirectoryAtPath:error:), (IMP)TVRelay_contentsOfDir, (IMP *)&gOrigContentsOfDir);
+    TVRelayReplaceIMP(cls, @selector(attributesOfItemAtPath:error:), (IMP)TVRelay_attributesOfItem, (IMP *)&gOrigAttributes);
+}
+
+/* UIApplication hooks */
+typedef void (*TVSendEventFn)(id, SEL, UIEvent *);
+typedef BOOL (*TVCanOpenURLFn)(id, SEL, NSURL *);
+static TVSendEventFn gOrigSendEvent;
+static TVCanOpenURLFn gOrigCanOpenURL;
+
+static void TVRelay_sendEvent(id self, SEL _cmd, UIEvent *event) {
     NSSet<UITouch *> *touches = event.allTouches;
     NSInteger active = 0;
     for (UITouch *touch in touches) {
@@ -542,75 +1006,180 @@ static void TVRelayPresentConfigAlert(void) {
         gRelayTouchStart = 0;
         gRelayGestureFired = NO;
     }
-    [self relay_sendEvent:event];
+    gOrigSendEvent(self, _cmd, event);
 }
 
-@end
+static BOOL TVRelay_canOpenURL(id self, SEL _cmd, NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"cydia"] || [scheme isEqualToString:@"sileo"] ||
+        [scheme isEqualToString:@"zebra"] || [scheme isEqualToString:@"installer"] ||
+        [scheme isEqualToString:@"frida"]) {
+        return NO;
+    }
+    return gOrigCanOpenURL(self, _cmd, url);
+}
+
+static void TVRelayInstallUIKitHooks(void) {
+    Class cls = objc_getClass("UIApplication");
+    if (!cls) {
+        return;
+    }
+    TVRelayReplaceIMP(cls, @selector(sendEvent:), (IMP)TVRelay_sendEvent, (IMP *)&gOrigSendEvent);
+    TVRelayReplaceIMP(cls, @selector(canOpenURL:), (IMP)TVRelay_canOpenURL, (IMP *)&gOrigCanOpenURL);
+}
+
+/* NSURLSession hooks (C IMPs, no extra selectors on the class) */
+typedef NSURLSessionDataTask *(*TVDataTaskRequestFn)(id, SEL, NSURLRequest *);
+typedef NSURLSessionDataTask *(*TVDataTaskRequestCompletionFn)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *));
+typedef NSURLSessionDataTask *(*TVDataTaskURLFn)(id, SEL, NSURL *);
+typedef NSURLSessionDataTask *(*TVDataTaskURLCompletionFn)(id, SEL, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *));
+typedef NSURLSessionUploadTask *(*TVUploadRequestDataFn)(id, SEL, NSURLRequest *, NSData *);
+typedef NSURLSessionUploadTask *(*TVUploadRequestDataCompletionFn)(id, SEL, NSURLRequest *, NSData *, void (^)(NSData *, NSURLResponse *, NSError *));
+typedef NSURLSessionUploadTask *(*TVUploadRequestFileFn)(id, SEL, NSURLRequest *, NSURL *);
+typedef NSURLSessionUploadTask *(*TVUploadRequestFileCompletionFn)(id, SEL, NSURLRequest *, NSURL *, void (^)(NSData *, NSURLResponse *, NSError *));
+typedef NSURLSessionUploadTask *(*TVUploadStreamedFn)(id, SEL, NSURLRequest *);
+typedef NSURLSessionDownloadTask *(*TVDownRequestFn)(id, SEL, NSURLRequest *);
+typedef NSURLSessionDownloadTask *(*TVDownRequestCompletionFn)(id, SEL, NSURLRequest *, void (^)(NSURL *, NSURLResponse *, NSError *));
+typedef NSURLSessionDownloadTask *(*TVDownURLFn)(id, SEL, NSURL *);
+typedef NSURLSessionDownloadTask *(*TVDownURLCompletionFn)(id, SEL, NSURL *, void (^)(NSURL *, NSURLResponse *, NSError *));
+typedef NSURLSessionWebSocketTask *(*TVWebSocketRequestFn)(id, SEL, NSURLRequest *);
+typedef NSURLSessionWebSocketTask *(*TVWebSocketURLFn)(id, SEL, NSURL *);
+typedef NSURLSessionWebSocketTask *(*TVWebSocketProtocolsFn)(id, SEL, NSURL *, NSArray<NSString *> *);
+
+static TVDataTaskRequestFn gOrigDataTaskRequest;
+static TVDataTaskRequestCompletionFn gOrigDataTaskRequestCompletion;
+static TVDataTaskURLFn gOrigDataTaskURL;
+static TVDataTaskURLCompletionFn gOrigDataTaskURLCompletion;
+static TVUploadRequestDataFn gOrigUploadRequestData;
+static TVUploadRequestDataCompletionFn gOrigUploadRequestDataCompletion;
+static TVUploadRequestFileFn gOrigUploadRequestFile;
+static TVUploadRequestFileCompletionFn gOrigUploadRequestFileCompletion;
+static TVUploadStreamedFn gOrigUploadStreamed;
+static TVDownRequestFn gOrigDownRequest;
+static TVDownRequestCompletionFn gOrigDownRequestCompletion;
+static TVDownURLFn gOrigDownURL;
+static TVDownURLCompletionFn gOrigDownURLCompletion;
+static TVWebSocketRequestFn gOrigWebSocketRequest;
+static TVWebSocketURLFn gOrigWebSocketURL;
+static TVWebSocketProtocolsFn gOrigWebSocketProtocols;
+
+static NSURLSessionDataTask *TVRelay_dataTaskRequest(id self, SEL _cmd, NSURLRequest *request) {
+    return gOrigDataTaskRequest(self, _cmd, TVRelayRewriteRequest(request));
+}
+
+static NSURLSessionDataTask *TVRelay_dataTaskRequestCompletion(id self, SEL _cmd, NSURLRequest *request,
+                                                              void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    return gOrigDataTaskRequestCompletion(self, _cmd, TVRelayRewriteRequest(request), handler);
+}
+
+static NSURLSessionDataTask *TVRelay_dataTaskURL(id self, SEL _cmd, NSURL *url) {
+    return gOrigDataTaskURL(self, _cmd, TVRelayRewriteURL(url));
+}
+
+static NSURLSessionDataTask *TVRelay_dataTaskURLCompletion(id self, SEL _cmd, NSURL *url,
+                                                          void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    return gOrigDataTaskURLCompletion(self, _cmd, TVRelayRewriteURL(url), handler);
+}
+
+static NSURLSessionUploadTask *TVRelay_uploadRequestData(id self, SEL _cmd, NSURLRequest *request, NSData *data) {
+    return gOrigUploadRequestData(self, _cmd, TVRelayRewriteRequest(request), data);
+}
+
+static NSURLSessionUploadTask *TVRelay_uploadRequestDataCompletion(id self, SEL _cmd, NSURLRequest *request,
+                                                                  NSData *data,
+                                                                  void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    return gOrigUploadRequestDataCompletion(self, _cmd, TVRelayRewriteRequest(request), data, handler);
+}
+
+static NSURLSessionUploadTask *TVRelay_uploadRequestFile(id self, SEL _cmd, NSURLRequest *request, NSURL *fileURL) {
+    return gOrigUploadRequestFile(self, _cmd, TVRelayRewriteRequest(request), fileURL);
+}
+
+static NSURLSessionUploadTask *TVRelay_uploadRequestFileCompletion(id self, SEL _cmd, NSURLRequest *request,
+                                                                  NSURL *fileURL,
+                                                                  void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+    return gOrigUploadRequestFileCompletion(self, _cmd, TVRelayRewriteRequest(request), fileURL, handler);
+}
+
+static NSURLSessionUploadTask *TVRelay_uploadStreamed(id self, SEL _cmd, NSURLRequest *request) {
+    return gOrigUploadStreamed(self, _cmd, TVRelayRewriteRequest(request));
+}
+
+static NSURLSessionDownloadTask *TVRelay_downloadRequest(id self, SEL _cmd, NSURLRequest *request) {
+    return gOrigDownRequest(self, _cmd, TVRelayRewriteRequest(request));
+}
+
+static NSURLSessionDownloadTask *TVRelay_downloadRequestCompletion(id self, SEL _cmd, NSURLRequest *request,
+                                                                  void (^handler)(NSURL *, NSURLResponse *, NSError *)) {
+    return gOrigDownRequestCompletion(self, _cmd, TVRelayRewriteRequest(request), handler);
+}
+
+static NSURLSessionDownloadTask *TVRelay_downloadURL(id self, SEL _cmd, NSURL *url) {
+    return gOrigDownURL(self, _cmd, TVRelayRewriteURL(url));
+}
+
+static NSURLSessionDownloadTask *TVRelay_downloadURLCompletion(id self, SEL _cmd, NSURL *url,
+                                                              void (^handler)(NSURL *, NSURLResponse *, NSError *)) {
+    return gOrigDownURLCompletion(self, _cmd, TVRelayRewriteURL(url), handler);
+}
+
+static NSURLSessionWebSocketTask *TVRelay_websocketRequest(id self, SEL _cmd, NSURLRequest *request) {
+    return gOrigWebSocketRequest(self, _cmd, TVRelayRewriteRequest(request));
+}
+
+static NSURLSessionWebSocketTask *TVRelay_websocketURL(id self, SEL _cmd, NSURL *url) {
+    return gOrigWebSocketURL(self, _cmd, TVRelayRewriteURL(url));
+}
+
+static NSURLSessionWebSocketTask *TVRelay_websocketProtocols(id self, SEL _cmd, NSURL *url, NSArray<NSString *> *protocols) {
+    return gOrigWebSocketProtocols(self, _cmd, TVRelayRewriteURL(url), protocols);
+}
+
+static void TVRelayInstallSessionHooks(void) {
+    Class cls = objc_getClass("NSURLSession");
+    if (!cls) {
+        return;
+    }
+    TVRelayReplaceIMP(cls, @selector(dataTaskWithRequest:), (IMP)TVRelay_dataTaskRequest, (IMP *)&gOrigDataTaskRequest);
+    TVRelayReplaceIMP(cls, @selector(dataTaskWithRequest:completionHandler:), (IMP)TVRelay_dataTaskRequestCompletion, (IMP *)&gOrigDataTaskRequestCompletion);
+    TVRelayReplaceIMP(cls, @selector(dataTaskWithURL:), (IMP)TVRelay_dataTaskURL, (IMP *)&gOrigDataTaskURL);
+    TVRelayReplaceIMP(cls, @selector(dataTaskWithURL:completionHandler:), (IMP)TVRelay_dataTaskURLCompletion, (IMP *)&gOrigDataTaskURLCompletion);
+    TVRelayReplaceIMP(cls, @selector(uploadTaskWithRequest:fromData:), (IMP)TVRelay_uploadRequestData, (IMP *)&gOrigUploadRequestData);
+    TVRelayReplaceIMP(cls, @selector(uploadTaskWithRequest:fromData:completionHandler:), (IMP)TVRelay_uploadRequestDataCompletion, (IMP *)&gOrigUploadRequestDataCompletion);
+    TVRelayReplaceIMP(cls, @selector(uploadTaskWithRequest:fromFile:), (IMP)TVRelay_uploadRequestFile, (IMP *)&gOrigUploadRequestFile);
+    TVRelayReplaceIMP(cls, @selector(uploadTaskWithRequest:fromFile:completionHandler:), (IMP)TVRelay_uploadRequestFileCompletion, (IMP *)&gOrigUploadRequestFileCompletion);
+    TVRelayReplaceIMP(cls, @selector(uploadTaskWithStreamedRequest:), (IMP)TVRelay_uploadStreamed, (IMP *)&gOrigUploadStreamed);
+    TVRelayReplaceIMP(cls, @selector(downloadTaskWithRequest:), (IMP)TVRelay_downloadRequest, (IMP *)&gOrigDownRequest);
+    TVRelayReplaceIMP(cls, @selector(downloadTaskWithRequest:completionHandler:), (IMP)TVRelay_downloadRequestCompletion, (IMP *)&gOrigDownRequestCompletion);
+    TVRelayReplaceIMP(cls, @selector(downloadTaskWithURL:), (IMP)TVRelay_downloadURL, (IMP *)&gOrigDownURL);
+    TVRelayReplaceIMP(cls, @selector(downloadTaskWithURL:completionHandler:), (IMP)TVRelay_downloadURLCompletion, (IMP *)&gOrigDownURLCompletion);
+    TVRelayReplaceIMP(cls, @selector(webSocketTaskWithRequest:), (IMP)TVRelay_websocketRequest, (IMP *)&gOrigWebSocketRequest);
+    TVRelayReplaceIMP(cls, @selector(webSocketTaskWithURL:), (IMP)TVRelay_websocketURL, (IMP *)&gOrigWebSocketURL);
+    TVRelayReplaceIMP(cls, @selector(webSocketTaskWithURL:protocols:), (IMP)TVRelay_websocketProtocols, (IMP *)&gOrigWebSocketProtocols);
+}
 
 __attribute__((constructor))
 static void TVRelayInit(void) {
     @autoreleasepool {
         TVRelayLoadConfig();
+        TVRelayInstallAntiDetection();
+        TVRelayInstallFileManagerHooks();
+        TVRelayInstallUIKitHooks();
+        TVRelayInstallSessionHooks();
 
-        Class sessionClass = objc_getClass("NSURLSession");
-        if (sessionClass) {
-            TVRelaySwizzle(sessionClass, @selector(dataTaskWithRequest:), @selector(relay_dataTaskWithRequest:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(dataTaskWithRequest:completionHandler:),
-                           @selector(relay_dataTaskWithRequest:completionHandler:));
-            TVRelaySwizzle(sessionClass, @selector(dataTaskWithURL:), @selector(relay_dataTaskWithURL:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(dataTaskWithURL:completionHandler:),
-                           @selector(relay_dataTaskWithURL:completionHandler:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(uploadTaskWithRequest:fromData:),
-                           @selector(relay_uploadTaskWithRequest:fromData:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(uploadTaskWithRequest:fromData:completionHandler:),
-                           @selector(relay_uploadTaskWithRequest:fromData:completionHandler:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(uploadTaskWithRequest:fromFile:),
-                           @selector(relay_uploadTaskWithRequest:fromFile:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(uploadTaskWithRequest:fromFile:completionHandler:),
-                           @selector(relay_uploadTaskWithRequest:fromFile:completionHandler:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(uploadTaskWithStreamedRequest:),
-                           @selector(relay_uploadTaskWithStreamedRequest:));
-            TVRelaySwizzle(sessionClass, @selector(downloadTaskWithRequest:), @selector(relay_downloadTaskWithRequest:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(downloadTaskWithRequest:completionHandler:),
-                           @selector(relay_downloadTaskWithRequest:completionHandler:));
-            TVRelaySwizzle(sessionClass, @selector(downloadTaskWithURL:), @selector(relay_downloadTaskWithURL:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(downloadTaskWithURL:completionHandler:),
-                           @selector(relay_downloadTaskWithURL:completionHandler:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(webSocketTaskWithRequest:),
-                           @selector(relay_webSocketTaskWithRequest:));
-            TVRelaySwizzle(sessionClass, @selector(webSocketTaskWithURL:), @selector(relay_webSocketTaskWithURL:));
-            TVRelaySwizzle(sessionClass,
-                           @selector(webSocketTaskWithURL:protocols:),
-                           @selector(relay_webSocketTaskWithURL:protocols:));
-        }
-
-        Class appClass = objc_getClass("UIApplication");
-        if (appClass) {
-            TVRelaySwizzle(appClass, @selector(sendEvent:), @selector(relay_sendEvent:));
-            [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
-                                                              object:nil
-                                                               queue:[NSOperationQueue mainQueue]
-                                                          usingBlock:^(NSNotification *note) {
-                if (gSetupScheduled) {
-                    return;
+        [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                          object:nil
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            if (gSetupScheduled) {
+                return;
+            }
+            gSetupScheduled = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (TVRelayConfigNeedsSetup()) {
+                    TVRelayPresentConfigAlert();
                 }
-                gSetupScheduled = YES;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (TVRelayConfigNeedsSetup()) {
-                        TVRelayPresentConfigAlert();
-                    }
-                });
-            }];
-        }
+            });
+        }];
     }
 }
