@@ -46,7 +46,6 @@
 #import <dispatch/dispatch.h>
 #import <signal.h>
 #import <execinfo.h>
-#import <ucontext.h>
 #import <sys/time.h>
 #import <time.h>
 
