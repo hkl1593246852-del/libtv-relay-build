@@ -44,6 +44,11 @@
 #import <stdlib.h>
 #import <ctype.h>
 #import <dispatch/dispatch.h>
+#import <signal.h>
+#import <execinfo.h>
+#import <ucontext.h>
+#import <sys/time.h>
+#import <time.h>
 
 #ifndef P_TRACED
 #define P_TRACED 0x00080000
@@ -56,7 +61,7 @@ static NSString *gForceScheme;
 static BOOL gLog;
 static BOOL gAntiDetect = YES;
 static BOOL gStripDeviceRisk = YES;
-static BOOL gDisableDeviceRiskSDK = YES;
+static BOOL gDisableDeviceRiskSDK = NO;
 static NSString *gDeviceRiskTokenOverride = nil;
 
 static BOOL gConfigAlertVisible = NO;
@@ -71,6 +76,18 @@ static int gVisibleImageCount = 0;
 static const char *gSelfImagePath = NULL;
 static intptr_t gMainSlide = 0;
 
+static BOOL gAutoPrompt = NO;
+static int gTraceFD = -1;
+static char gTracePath[1024];
+static char gCrashPath[1024];
+static char gCrashSeenPath[1024];
+static volatile sig_atomic_t gCrashHandling = 0;
+static char gCrashAltStack[65536];
+static BOOL gOverlayBusy = NO;
+static UIWindow *gOverlayWindow = nil;
+static UIViewController *gOverlayRoot = nil;
+static UIWindow *gPreviousKeyWindow = nil;
+
 static void TVRelayLog(NSString *fmt, ...) {
     if (!gLog) {
         return;
@@ -82,6 +99,179 @@ static void TVRelayLog(NSString *fmt, ...) {
     NSLog(@"[libtvrelay] %@", message);
 }
 
+static void TVRelayTrace(const char *fmt, ...) {
+    if (gTraceFD < 0) {
+        return;
+    }
+    char buffer[2048];
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    int prefix = snprintf(buffer, sizeof(buffer), "[%ld.%03ld] ",
+                          (long)tv.tv_sec, (long)(tv.tv_usec / 1000));
+    if (prefix < 0) {
+        return;
+    }
+    if ((size_t)prefix >= sizeof(buffer)) {
+        prefix = (int)sizeof(buffer) - 1;
+    }
+    va_list args;
+    va_start(args, fmt);
+    int body = vsnprintf(buffer + prefix, sizeof(buffer) - (size_t)prefix, fmt, args);
+    va_end(args);
+    if (body < 0) {
+        body = 0;
+    }
+    size_t length = (size_t)prefix + (size_t)body;
+    if (length >= sizeof(buffer) - 1) {
+        length = sizeof(buffer) - 1;
+    }
+    if (length == 0 || buffer[length - 1] != '\n') {
+        if (length < sizeof(buffer) - 1) {
+            buffer[length++] = '\n';
+        }
+    }
+    write(gTraceFD, buffer, length);
+}
+
+static void TVRelayWriteAll(int fd, const char *text, size_t length) {
+    while (length > 0) {
+        ssize_t written = write(fd, text, length);
+        if (written <= 0) {
+            break;
+        }
+        text += written;
+        length -= (size_t)written;
+    }
+}
+
+static void TVRelayInitDiagnostics(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) {
+        return;
+    }
+    NSString *trace = [docs stringByAppendingPathComponent:@"ltvdiag.log"];
+    NSString *crash = [docs stringByAppendingPathComponent:@"ltvcrash.log"];
+    NSString *seen = [docs stringByAppendingPathComponent:@"ltvcrash.seen"];
+    snprintf(gTracePath, sizeof(gTracePath), "%s", trace.UTF8String ?: "");
+    snprintf(gCrashPath, sizeof(gCrashPath), "%s", crash.UTF8String ?: "");
+    snprintf(gCrashSeenPath, sizeof(gCrashSeenPath), "%s", seen.UTF8String ?: "");
+
+    struct stat st;
+    if (gTracePath[0] && stat(gTracePath, &st) == 0 && st.st_size > 512 * 1024) {
+        int trunc = open(gTracePath, O_WRONLY | O_TRUNC, 0644);
+        if (trunc >= 0) {
+            close(trunc);
+        }
+    }
+    if (gTracePath[0]) {
+        gTraceFD = open(gTracePath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    }
+    TVRelayTrace("diagnostics start");
+}
+
+static void TVRelayCrashSignalHandler(int signalNumber, siginfo_t *info, void *context) {
+    (void)context;
+    int savedErrno = errno;
+    if (gCrashHandling) {
+        signal(signalNumber, SIG_DFL);
+        raise(signalNumber);
+        return;
+    }
+    gCrashHandling = 1;
+
+    int fd = gCrashPath[0] ? open(gCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644) : -1;
+    if (fd >= 0) {
+        char line[1024];
+        int length = snprintf(line, sizeof(line),
+                              "\n==== LibTV crash %ld ====\nsignal=%d\nfault=%p\n",
+                              (long)time(NULL), signalNumber,
+                              info ? info->si_addr : NULL);
+        if (length > 0) {
+            TVRelayWriteAll(fd, line, (size_t)length);
+        }
+
+        void *frames[64];
+        int count = backtrace(frames, 64);
+        for (int i = 0; i < count; i++) {
+            Dl_info symbol;
+            if (dladdr(frames[i], &symbol) && symbol.dli_fname) {
+                const char *base = strrchr(symbol.dli_fname, '/');
+                base = base ? base + 1 : symbol.dli_fname;
+                uintptr_t offset = (uintptr_t)frames[i] - (uintptr_t)symbol.dli_fbase;
+                length = snprintf(line, sizeof(line), "#%02d %p %s%s+0x%lx\n",
+                                  i, frames[i], base,
+                                  symbol.dli_sname ? " " : "",
+                                  (unsigned long)offset);
+            } else {
+                length = snprintf(line, sizeof(line), "#%02d %p\n", i, frames[i]);
+            }
+            if (length > 0) {
+                TVRelayWriteAll(fd, line, (size_t)length);
+            }
+        }
+
+        int trace = gTracePath[0] ? open(gTracePath, O_RDONLY) : -1;
+        if (trace >= 0) {
+            off_t size = lseek(trace, 0, SEEK_END);
+            off_t start = size > 8192 ? size - 8192 : 0;
+            lseek(trace, start, SEEK_SET);
+            char chunk[1024];
+            ssize_t got;
+            while ((got = read(trace, chunk, sizeof(chunk))) > 0) {
+                TVRelayWriteAll(fd, chunk, (size_t)got);
+            }
+            close(trace);
+        }
+        close(fd);
+    }
+
+    signal(signalNumber, SIG_DFL);
+    raise(signalNumber);
+    errno = savedErrno;
+}
+
+static void TVRelayExceptionHandler(NSException *exception) {
+    if (!gCrashPath[0]) {
+        return;
+    }
+    NSArray<NSString *> *stack = exception.callStackSymbols;
+    NSString *text = [NSString stringWithFormat:
+        @"\n==== ObjC exception %ld ====\nname=%@\nreason=%@\n%@\n",
+        (long)time(NULL), exception.name ?: @"?",
+        exception.reason ?: @"?",
+        stack ? [stack componentsJoinedByString:@"\n"] : @"(no stack)"];
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    int fd = open(gCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0 && data) {
+        TVRelayWriteAll(fd, data.bytes, data.length);
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static void TVRelayInstallCrashHandlers(void) {
+    NSSetUncaughtExceptionHandler(&TVRelayExceptionHandler);
+
+    stack_t alternate;
+    memset(&alternate, 0, sizeof(alternate));
+    alternate.ss_sp = gCrashAltStack;
+    alternate.ss_size = sizeof(gCrashAltStack);
+    alternate.ss_flags = 0;
+    sigaltstack(&alternate, NULL);
+
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = TVRelayCrashSignalHandler;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    const int signals[] = {SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE};
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
+        sigaction(signals[i], &action, NULL);
+    }
+    TVRelayTrace("crash handlers installed");
+}
+
 static void TVRelayResetConfig(void) {
     gHostMap = @{};
     gHeaderMap = @{};
@@ -90,8 +280,9 @@ static void TVRelayResetConfig(void) {
     gLog = NO;
     gAntiDetect = YES;
     gStripDeviceRisk = YES;
-    gDisableDeviceRiskSDK = YES;
+    gDisableDeviceRiskSDK = NO;
     gDeviceRiskTokenOverride = nil;
+    gAutoPrompt = NO;
 }
 
 static void TVRelayLoadConfig(void) {
@@ -122,6 +313,7 @@ static void TVRelayLoadConfig(void) {
         }
     }
     if (!cfg) {
+        TVRelayTrace("no config file");
         return;
     }
 
@@ -133,8 +325,11 @@ static void TVRelayLoadConfig(void) {
     if ([cfg[@"strip_device_risk"] respondsToSelector:@selector(boolValue)]) {
         gStripDeviceRisk = [cfg[@"strip_device_risk"] boolValue];
     }
-    if ([cfg[@"disable_device_risk_sdk"] respondsToSelector:@selector(boolValue)]) {
-        gDisableDeviceRiskSDK = [cfg[@"disable_device_risk_sdk"] boolValue];
+    if ([cfg[@"force_disable_device_risk_sdk"] respondsToSelector:@selector(boolValue)]) {
+        gDisableDeviceRiskSDK = [cfg[@"force_disable_device_risk_sdk"] boolValue];
+    }
+    if ([cfg[@"auto_prompt"] respondsToSelector:@selector(boolValue)]) {
+        gAutoPrompt = [cfg[@"auto_prompt"] boolValue];
     }
     if ([cfg[@"device_risk_token_override"] isKindOfClass:[NSString class]]) {
         NSString *override = cfg[@"device_risk_token_override"];
@@ -185,6 +380,9 @@ static void TVRelayLoadConfig(void) {
 
     TVRelayLog(@"loaded hosts=%@ headers=%@ remove=%@ anti_detect=%d",
                gHostMap, gHeaderMap.allKeys, gRemoveHeaders, gAntiDetect ? 1 : 0);
+    TVRelayTrace("config loaded path=%s hosts=%lu headerKeys=%lu anti_detect=%d auto_prompt=%d",
+                 cfgPath.UTF8String ?: "?", (unsigned long)gHostMap.count,
+                 (unsigned long)gHeaderMap.count, gAntiDetect ? 1 : 0, gAutoPrompt ? 1 : 0);
 }
 
 static NSURL *TVRelayRewriteURL(NSURL *url) {
@@ -245,6 +443,9 @@ static NSURL *TVRelayRewriteURL(NSURL *url) {
     NSURL *rewritten = parts.URL;
     if (rewritten) {
         TVRelayLog(@"url %@ -> %@", url, rewritten);
+        TVRelayTrace("rewrite %s%s -> %s%s",
+                     url.host.UTF8String ?: "?", url.path.UTF8String ?: "",
+                     rewritten.host.UTF8String ?: "?", rewritten.path.UTF8String ?: "");
         return rewritten;
     }
     return url;
@@ -337,6 +538,17 @@ static NSURLRequest *TVRelayRewriteRequest(NSURLRequest *request) {
                    [host hasSuffix:@".liblib.tv"];
     if (!mapped && !appHost) {
         return request;
+    }
+
+    {
+        char line[512];
+        snprintf(line, sizeof(line), "req %.12s %s%s%s mapped=%d strip=%d",
+                 request.HTTPMethod.UTF8String ?: "?",
+                 host.UTF8String ?: "?",
+                 request.URL.path.UTF8String ?: "",
+                 request.URL.query.length ? "?..." : "",
+                 mapped ? 1 : 0, gStripDeviceRisk ? 1 : 0);
+        TVRelayTrace("%s", line);
     }
 
     NSMutableURLRequest *copy = [request mutableCopy];
@@ -482,37 +694,97 @@ static BOOL TVRelayConfigNeedsSetup(void) {
     return NO;
 }
 
-static UIViewController *TVRelayTopViewController(void) {
+static UIWindowScene *TVRelayForegroundWindowScene(void) {
     UIApplication *app = [UIApplication sharedApplication];
-    UIWindow *keyWindow = nil;
-    for (UIWindow *window in app.windows) {
-        if (window.isKeyWindow) {
-            keyWindow = window;
-            break;
+    UIWindowScene *fallback = nil;
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        if (scene.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)scene;
+        }
+        if (!fallback) {
+            fallback = (UIWindowScene *)scene;
         }
     }
-    if (!keyWindow) {
-        keyWindow = app.windows.firstObject;
+    return fallback;
+}
+
+static UIWindow *TVRelayCurrentKeyWindow(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIWindow *window in app.windows) {
+        if (window.isKeyWindow) {
+            return window;
+        }
     }
-    UIViewController *controller = keyWindow.rootViewController;
-    while (controller.presentedViewController) {
-        controller = controller.presentedViewController;
+    return nil;
+}
+
+static void TVRelayOverlayFinish(void) {
+    UIWindow *window = gOverlayWindow;
+    UIViewController *root = gOverlayRoot;
+    UIWindow *previous = gPreviousKeyWindow;
+    gOverlayWindow = nil;
+    gOverlayRoot = nil;
+    gPreviousKeyWindow = nil;
+    gOverlayBusy = NO;
+    if (root.presentedViewController) {
+        [root dismissViewControllerAnimated:NO completion:nil];
     }
-    return controller;
+    window.hidden = YES;
+    if (previous) {
+        [previous makeKeyWindow];
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        window.hidden = YES;
+    });
+}
+
+static BOOL TVRelayPresentOverlayAlert(UIAlertController *alert) {
+    if (gOverlayBusy) {
+        TVRelayTrace("overlay busy, alert skipped");
+        return NO;
+    }
+    UIWindowScene *scene = TVRelayForegroundWindowScene();
+    if (!scene) {
+        TVRelayTrace("no window scene");
+        return NO;
+    }
+    gOverlayBusy = YES;
+    if (!gOverlayWindow) {
+        gPreviousKeyWindow = TVRelayCurrentKeyWindow();
+        UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+        window.windowLevel = UIWindowLevelAlert + 100;
+        window.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+        UIViewController *root = [[UIViewController alloc] init];
+        root.view.backgroundColor = [UIColor clearColor];
+        window.rootViewController = root;
+        gOverlayWindow = window;
+        gOverlayRoot = root;
+        [window makeKeyAndVisible];
+    }
+    if (!gOverlayRoot.presentedViewController) {
+        [gOverlayRoot presentViewController:alert animated:YES completion:nil];
+    }
+    return YES;
 }
 
 static void TVRelayShowMessage(NSString *title, NSString *text) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        UIViewController *top = TVRelayTopViewController();
-        if (!top || [top isKindOfClass:[UIAlertController class]] || top.isBeingPresented || top.isBeingDismissed) {
-            TVRelayLog(@"skip message presentation: %@", title);
-            return;
-        }
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                        message:text
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        [top presentViewController:alert animated:YES completion:nil];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            TVRelayOverlayFinish();
+        }]];
+        if (!TVRelayPresentOverlayAlert(alert)) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!TVRelayPresentOverlayAlert(alert)) {
+                    TVRelayLog(@"skip message presentation: %@", title);
+                }
+            });
+        }
     });
 }
 
@@ -535,7 +807,8 @@ static void TVRelaySaveAndApply(NSString *hostInput, NSString *keyInput) {
         @"force_scheme": @"https",
         @"anti_detect": @YES,
         @"strip_device_risk": @YES,
-        @"disable_device_risk_sdk": @YES,
+        @"force_disable_device_risk_sdk": @NO,
+        @"auto_prompt": @NO,
         @"hosts": @{
             @"api.liblib.tv": host,
             @"appapi.libtv.com": host,
@@ -557,8 +830,81 @@ static void TVRelaySaveAndApply(NSString *hostInput, NSString *keyInput) {
         TVRelayShowMessage(@"保存出错", error.localizedDescription ?: @"写入 Documents 出错");
         return;
     }
+    TVRelayTrace("config saved host=%s", host.UTF8String ?: "?");
     TVRelayLoadConfig();
     TVRelayShowMessage(@"已保存", @"中转设置已生效。");
+}
+
+static void TVRelayPresentCrashReport(void) {
+    if (!gCrashPath[0] || gOverlayBusy) {
+        return;
+    }
+    struct stat st;
+    if (stat(gCrashPath, &st) != 0 || st.st_size <= 0) {
+        return;
+    }
+    time_t seen = 0;
+    if (gCrashSeenPath[0]) {
+        int fd = open(gCrashSeenPath, O_RDONLY);
+        if (fd >= 0) {
+            char buffer[32];
+            ssize_t got = read(fd, buffer, sizeof(buffer) - 1);
+            close(fd);
+            if (got > 0) {
+                buffer[got] = '\0';
+                seen = (time_t)strtoll(buffer, NULL, 10);
+            }
+        }
+    }
+    if (st.st_mtime <= seen) {
+        return;
+    }
+
+    NSError *error = nil;
+    NSString *full = [NSString stringWithContentsOfFile:[NSString stringWithUTF8String:gCrashPath]
+                                               encoding:NSUTF8StringEncoding
+                                                  error:&error];
+    if (!full.length) {
+        return;
+    }
+    NSRange start = [full rangeOfString:@"==== LibTV crash" options:NSBackwardsSearch];
+    NSString *tail = start.location == NSNotFound ? full : [full substringFromIndex:start.location];
+    NSString *preview = tail.length > 2600 ? [tail substringToIndex:2600] : tail;
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"LibTV 闪退诊断"
+                                                                   message:preview
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"复制日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [UIPasteboard generalPasteboard].string = full;
+        int mark = open(gCrashSeenPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mark >= 0) {
+            char buffer[32];
+            int length = snprintf(buffer, sizeof(buffer), "%ld", (long)st.st_mtime);
+            if (length > 0) {
+                TVRelayWriteAll(mark, buffer, (size_t)length);
+            }
+            close(mark);
+        }
+        TVRelayTrace("crash log copied");
+        TVRelayOverlayFinish();
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"关闭" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        int mark = open(gCrashSeenPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mark >= 0) {
+            char buffer[32];
+            int length = snprintf(buffer, sizeof(buffer), "%ld", (long)st.st_mtime);
+            if (length > 0) {
+                TVRelayWriteAll(mark, buffer, (size_t)length);
+            }
+            close(mark);
+        }
+        TVRelayOverlayFinish();
+    }]];
+    if (!TVRelayPresentOverlayAlert(alert)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            TVRelayPresentCrashReport();
+        });
+    }
 }
 
 static void TVRelayPresentConfigAlert(void) {
@@ -566,21 +912,10 @@ static void TVRelayPresentConfigAlert(void) {
         if (gConfigAlertVisible) {
             return;
         }
-        UIViewController *top = TVRelayTopViewController();
-        if (!top) {
-            if (gPresentRetries < 6) {
-                gPresentRetries += 1;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    TVRelayPresentConfigAlert();
-                });
-            }
+        if (gOverlayBusy) {
             return;
         }
-        gPresentRetries = 0;
-
-        if ([top isKindOfClass:[UIAlertController class]] || top.isBeingPresented || top.isBeingDismissed) {
-            return;
-        }
+        gConfigAlertVisible = YES;
 
         NSString *host = gHostMap[@"api.liblib.tv"] ?: gHostMap.allValues.firstObject ?: @"";
         NSString *auth = gHeaderMap[@"authorization"] ?: @"";
@@ -607,19 +942,24 @@ static void TVRelayPresentConfigAlert(void) {
             field.autocorrectionType = UITextAutocorrectionTypeNo;
         }];
 
-        gConfigAlertVisible = YES;
+        __weak UIAlertController *weakAlert = alert;
         [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
             gConfigAlertVisible = NO;
+            TVRelayOverlayFinish();
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-            NSString *hostText = alert.textFields.firstObject.text;
-            NSString *keyText = alert.textFields.lastObject.text;
+            UIAlertController *strongAlert = weakAlert;
+            NSString *hostText = strongAlert.textFields.firstObject.text;
+            NSString *keyText = strongAlert.textFields.lastObject.text;
             gConfigAlertVisible = NO;
-            dispatch_async(dispatch_get_main_queue(), ^{
+            TVRelayOverlayFinish();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 TVRelaySaveAndApply(hostText, keyText);
             });
         }]];
-        [top presentViewController:alert animated:YES completion:nil];
+        if (!TVRelayPresentOverlayAlert(alert)) {
+            gConfigAlertVisible = NO;
+        }
     });
 }
 
@@ -1701,24 +2041,31 @@ static void TVRelayNeutralizeProtector(void) {
 __attribute__((constructor))
 static void TVRelayInit(void) {
     @autoreleasepool {
+        TVRelayInitDiagnostics();
         TVRelayLoadConfig();
+        TVRelayInstallCrashHandlers();
         TVRelayInstallAntiDetection();
         TVRelayDisableAliyunRiskSDK();
         TVRelayNeutralizeProtector();
         TVRelayInstallFileManagerHooks();
         TVRelayInstallUIKitHooks();
         TVRelayInstallSessionHooks();
+        TVRelayTrace("hooks installed");
 
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                           object:nil
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(NSNotification *note) {
+            TVRelayTrace("app became active");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                TVRelayPresentCrashReport();
+            });
             if (gSetupScheduled) {
                 return;
             }
             gSetupScheduled = YES;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (TVRelayConfigNeedsSetup()) {
+                if (gAutoPrompt && TVRelayConfigNeedsSetup()) {
                     TVRelayPresentConfigAlert();
                 }
             });
