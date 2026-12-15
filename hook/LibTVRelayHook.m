@@ -26,7 +26,6 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <mach/vm_region.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -495,25 +494,25 @@ static BOOL TVRelayNSStringHidden(NSString *path) {
 
 static void TVRelayWritePointer(uintptr_t address, void *value) {
     vm_size_t pageSize = vm_page_size ? vm_page_size : 4096;
-    mach_vm_address_t page = (mach_vm_address_t)address & ~(mach_vm_address_t)(pageSize - 1);
+    vm_address_t page = (vm_address_t)address & ~(vm_address_t)(pageSize - 1);
 
     vm_region_basic_info_data_64_t info;
     vm_size_t regionSize = 0;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t objectName = MACH_PORT_NULL;
-    mach_vm_address_t region = page;
+    vm_address_t region = page;
     vm_prot_t original = VM_PROT_READ | VM_PROT_WRITE;
 
-    if (mach_vm_region(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
-                       (vm_region_info_t)&info, &count, &objectName) == KERN_SUCCESS) {
+    if (vm_region_64(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+                     (vm_region_info_t)&info, &count, &objectName) == KERN_SUCCESS) {
         original = info.protection;
     }
 
-    kern_return_t kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
-                                       original | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, false,
+                                  original | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
-        kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
-                             VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        kr = vm_protect(mach_task_self(), page, pageSize, false,
+                        VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
     }
     if (kr != KERN_SUCCESS) {
         TVRelayLog(@"vm_protect failed at %p (kr=%d)", (void *)address, kr);
@@ -521,7 +520,7 @@ static void TVRelayWritePointer(uintptr_t address, void *value) {
     }
 
     *(void * volatile *)address = value;
-    mach_vm_protect(mach_task_self(), page, pageSize, false, original);
+    vm_protect(mach_task_self(), page, pageSize, false, original);
 }
 
 static void TVRelayPatchSlotArray(const uintptr_t *slots, size_t count, intptr_t slide,
@@ -626,12 +625,6 @@ static void TVRelayHideLoadCommand(void) {
     uintptr_t target = 0;
     uint32_t targetSize = 0;
 
-    for (uint32_t i = 0; i < ncmds; i++) {
-        struct load_command *cmd = (struct load_command *)(commandsBase + 0);
-        (void)cmd;
-        break;
-    }
-
     uintptr_t cursor = commandsBase;
     for (uint32_t i = 0; i < ncmds; i++) {
         struct load_command *cmd = (struct load_command *)cursor;
@@ -654,19 +647,19 @@ static void TVRelayHideLoadCommand(void) {
     }
 
     vm_size_t pageSize = vm_page_size ? vm_page_size : 4096;
-    mach_vm_address_t page = (mach_vm_address_t)headerAddress & ~(mach_vm_address_t)(pageSize - 1);
+    vm_address_t page = (vm_address_t)headerAddress & ~(vm_address_t)(pageSize - 1);
     vm_region_basic_info_data_64_t info;
     vm_size_t regionSize = 0;
     mach_msg_type_number_t infoCount = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t objectName = MACH_PORT_NULL;
-    mach_vm_address_t region = page;
+    vm_address_t region = page;
     vm_prot_t original = VM_PROT_READ | VM_PROT_EXECUTE;
-    if (mach_vm_region(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
-                       (vm_region_info_t)&info, &infoCount, &objectName) == KERN_SUCCESS) {
+    if (vm_region_64(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+                     (vm_region_info_t)&info, &infoCount, &objectName) == KERN_SUCCESS) {
         original = info.protection;
     }
-    kern_return_t kr = mach_vm_protect(mach_task_self(), page, pageSize, false,
-                                       original | VM_PROT_WRITE | VM_PROT_COPY);
+    kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, false,
+                                  original | VM_PROT_WRITE | VM_PROT_COPY);
     if (kr != KERN_SUCCESS) {
         return;
     }
@@ -680,7 +673,7 @@ static void TVRelayHideLoadCommand(void) {
     mutableHeader->ncmds = ncmds - 1;
     mutableHeader->sizeofcmds = sizeofcmds - targetSize;
 
-    mach_vm_protect(mach_task_self(), page, pageSize, false, original);
+    vm_protect(mach_task_self(), page, pageSize, false, original);
     TVRelayLog(@"removed own LC_LOAD_DYLIB from in-memory header");
 }
 
