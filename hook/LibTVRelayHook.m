@@ -2056,7 +2056,8 @@ static void TVRelayInit(void) {
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(NSNotification *note) {
             TVRelayTrace("app became active");
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            TVRelayInstallCrashHandlers();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 TVRelayPresentCrashReport();
             });
             if (gSetupScheduled) {
