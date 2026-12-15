@@ -1473,6 +1473,36 @@ static void TVRelay_initDeviceOptions(id self, SEL _cmd, NSString *appKey, NSDic
     }
 }
 
+static id TVRelayEmptySecurityToken(void) {
+    Class tokenClass = NSClassFromString(@"SecurityToken");
+    if (!tokenClass) {
+        return nil;
+    }
+    @try {
+        id token = [[tokenClass alloc] init];
+        [token setValue:@(10000) forKey:@"code"];
+        [token setValue:@"" forKey:@"token"];
+        return token;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static id TVRelay_getDeviceToken(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    TVRelayLog(@"SecurityDevice getDeviceToken forced empty");
+    return TVRelayEmptySecurityToken();
+}
+
+static id TVRelay_getDeviceTokenBiz(id self, SEL _cmd, id bizId) {
+    (void)self;
+    (void)_cmd;
+    (void)bizId;
+    TVRelayLog(@"SecurityDevice getDeviceToken: forced empty");
+    return TVRelayEmptySecurityToken();
+}
+
 static void TVRelayDisableAliyunRiskSDK(void) {
     if (!gAntiDetect || !gDisableDeviceRiskSDK) {
         return;
@@ -1487,7 +1517,11 @@ static void TVRelayDisableAliyunRiskSDK(void) {
                       (IMP)TVRelay_initDeviceOptions, &ignored);
     TVRelayReplaceIMP(cls, NSSelectorFromString(@"initDevice::"),
                       (IMP)TVRelay_initDeviceCallback, &ignored);
-    TVRelayLog(@"SecurityDevice init hooked");
+    TVRelayReplaceIMP(cls, NSSelectorFromString(@"getDeviceToken"),
+                      (IMP)TVRelay_getDeviceToken, &ignored);
+    TVRelayReplaceIMP(cls, NSSelectorFromString(@"getDeviceToken:"),
+                      (IMP)TVRelay_getDeviceTokenBiz, &ignored);
+    TVRelayLog(@"SecurityDevice init and token methods hooked");
 }
 
 __attribute__((constructor))
