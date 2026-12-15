@@ -55,6 +55,7 @@ static NSString *gForceScheme;
 static BOOL gLog;
 static BOOL gAntiDetect = YES;
 static BOOL gStripDeviceRisk = YES;
+static BOOL gDisableDeviceRiskSDK = YES;
 static NSString *gDeviceRiskTokenOverride = nil;
 
 static BOOL gConfigAlertVisible = NO;
@@ -88,6 +89,7 @@ static void TVRelayResetConfig(void) {
     gLog = NO;
     gAntiDetect = YES;
     gStripDeviceRisk = YES;
+    gDisableDeviceRiskSDK = YES;
     gDeviceRiskTokenOverride = nil;
 }
 
@@ -129,6 +131,9 @@ static void TVRelayLoadConfig(void) {
     }
     if ([cfg[@"strip_device_risk"] respondsToSelector:@selector(boolValue)]) {
         gStripDeviceRisk = [cfg[@"strip_device_risk"] boolValue];
+    }
+    if ([cfg[@"disable_device_risk_sdk"] respondsToSelector:@selector(boolValue)]) {
+        gDisableDeviceRiskSDK = [cfg[@"disable_device_risk_sdk"] boolValue];
     }
     if ([cfg[@"device_risk_token_override"] isKindOfClass:[NSString class]]) {
         NSString *override = cfg[@"device_risk_token_override"];
@@ -515,6 +520,7 @@ static void TVRelaySaveAndApply(NSString *hostInput, NSString *keyInput) {
         @"force_scheme": @"https",
         @"anti_detect": @YES,
         @"strip_device_risk": @YES,
+        @"disable_device_risk_sdk": @YES,
         @"hosts": @{
             @"api.liblib.tv": host,
             @"appapi.libtv.com": host,
@@ -1446,11 +1452,50 @@ static void TVRelayInstallSessionHooks(void) {
     TVRelayReplaceIMP(cls, @selector(webSocketTaskWithURL:protocols:), (IMP)TVRelay_websocketProtocols, (IMP *)&gOrigWebSocketProtocols);
 }
 
+static void TVRelay_initDeviceCallback(id self, SEL _cmd, NSString *appKey, void (^callback)(int)) {
+    (void)self;
+    (void)_cmd;
+    (void)appKey;
+    TVRelayLog(@"SecurityDevice init skipped (callback)");
+    if (callback) {
+        callback(10001);
+    }
+}
+
+static void TVRelay_initDeviceOptions(id self, SEL _cmd, NSString *appKey, NSDictionary *options, void (^callback)(int)) {
+    (void)self;
+    (void)_cmd;
+    (void)appKey;
+    (void)options;
+    TVRelayLog(@"SecurityDevice init skipped (options)");
+    if (callback) {
+        callback(10001);
+    }
+}
+
+static void TVRelayDisableAliyunRiskSDK(void) {
+    if (!gAntiDetect || !gDisableDeviceRiskSDK) {
+        return;
+    }
+    Class cls = objc_getClass("SecurityDevice");
+    if (!cls) {
+        TVRelayLog(@"SecurityDevice class missing");
+        return;
+    }
+    IMP ignored = NULL;
+    TVRelayReplaceIMP(cls, NSSelectorFromString(@"initDevice:withOptions:callback:"),
+                      (IMP)TVRelay_initDeviceOptions, &ignored);
+    TVRelayReplaceIMP(cls, NSSelectorFromString(@"initDevice::"),
+                      (IMP)TVRelay_initDeviceCallback, &ignored);
+    TVRelayLog(@"SecurityDevice init hooked");
+}
+
 __attribute__((constructor))
 static void TVRelayInit(void) {
     @autoreleasepool {
         TVRelayLoadConfig();
         TVRelayInstallAntiDetection();
+        TVRelayDisableAliyunRiskSDK();
         TVRelayInstallFileManagerHooks();
         TVRelayInstallUIKitHooks();
         TVRelayInstallSessionHooks();
